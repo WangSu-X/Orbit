@@ -1,0 +1,15 @@
+{
+  "name": "orbit",
+  "private": true,
+  "packageManager": "pnpm@11.21.0",
+  "engines": {
+    "node": "^24.0.0 || ^25.0.0 || ^26.0.0"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "check": "pnpm -r check",
+    "host": "pnpm --filter @orbit/host start",
+    "desktop": "pnpm --filter @orbit/desktop tauri dev",
+    "test": "pnpm --filter @orbit/host test"
+  }
+}

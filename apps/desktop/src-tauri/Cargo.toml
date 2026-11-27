@@ -1,0 +1,12 @@
+[package]
+name = "orbit"
+version = "0.3.0"
+description = "Desktop chat for remote agents"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+tauri = { version = "2", features = [] }

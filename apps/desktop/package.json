@@ -1,0 +1,27 @@
+{
+  "name": "@orbit/desktop",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
+    "build": "vue-tsc --noEmit && vite build",
+    "check": "vue-tsc --noEmit",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@orbit/host": "workspace:*",
+    "@tauri-apps/api": "^2",
+    "@trpc/client": "11.31.6",
+    "lucide-vue-next": "^0.577.0",
+    "superjson": "2.2.7",
+    "vue": "3.5.46"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.12.6",
+    "@vitejs/plugin-vue": "^6.0.0",
+    "typescript": "~5.9.3",
+    "vite": "7.3.8",
+    "vue-tsc": "^3.0.0"
+  }
+}

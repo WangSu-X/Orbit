@@ -1,0 +1,8 @@
+node_modules/
+dist/
+target/
+.orbit/
+.DS_Store
+*.sqlite*
+
+apps/desktop/src-tauri/gen/

@@ -1,0 +1,8 @@
+packages:
+  - apps/*
+allowBuilds:
+  better-sqlite3: true
+  esbuild: true
+minimumReleaseAgeExclude:
+  - '@trpc/client@11.31.6'
+  - '@trpc/server@11.31.6'

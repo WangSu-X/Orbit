@@ -1,0 +1,6 @@
+{
+  "identifier": "main",
+  "description": "Orbit's main local window",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

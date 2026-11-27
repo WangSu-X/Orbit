@@ -1,0 +1,519 @@
+<script setup lang="ts">
+import {
+  ArrowDown, ArrowRight, ArrowUp, Bot, Check, ChevronLeft, ChevronRight, CircleAlert, CircleStop,
+  Download, Folder, LockKeyhole, Menu, MessageCircle, Monitor, Orbit, Plus, Search, Settings2, Terminal, X,
+} from 'lucide-vue-next';
+import { computed, nextTick, reactive, ref, watch } from 'vue';
+import { emptyAgent, emptyServer, serverAddress } from './catalog';
+import type { ServerProfile } from './catalog';
+import { messageFor, native, useOrbit } from './orbit';
+
+const orbit = useOrbit();
+const {
+  servers, agents, activeAgent, activeServer, agentStatus, ready, status, attemptingServer, error, timeline,
+  currentRun, loading, sending, pending, workspaceRoots, tokens,
+} = orbit;
+type Page = 'chats' | 'agents' | 'compute';
+type Panel = 'agent' | 'server' | 'access';
+type AccessMode = 'chat' | 'connect' | 'import';
+const pages = [
+  { id: 'chats', label: '聊天', icon: MessageCircle },
+  { id: 'agents', label: 'Agents', icon: Bot },
+  { id: 'compute', label: 'Compute', icon: Monitor },
+] as const;
+const page = ref<Page>('chats');
+const agentSearch = ref('');
+const visibleAgents = computed(() => {
+  const query = agentSearch.value.trim().toLowerCase();
+  if (!query) return agents.value;
+  return agents.value.filter((item) => [item.name, item.instructions, computeName(item.serverId), 'Codex CLI']
+    .some((value) => value.toLowerCase().includes(query)));
+});
+const dialog = ref<HTMLDialogElement>();
+const panel = ref<Panel>('agent');
+const dialogError = ref('');
+const saving = ref(false);
+const agent = reactive({ ...emptyAgent });
+const server = reactive({ ...emptyServer });
+const agentId = ref<string>();
+const agentHasAdvanced = ref(false);
+const serverId = ref<string>();
+const previouslyConfiguredServer = ref<string | null>(null);
+const serverBack = ref<'agent' | 'compute'>('compute');
+const accessMode = ref<AccessMode>('chat');
+const accessTarget = ref<ServerProfile>();
+const accessToken = ref('');
+const sidebar = ref(false);
+const scrollArea = ref<HTMLDivElement>();
+const pinnedToBottom = ref(true);
+let scrollTop = 0;
+const drafts = reactive(new Map<string, string>());
+const draftKey = computed(() => activeAgent.value ? `${activeAgent.value.id}:${activeAgent.value.serverId ?? ''}` : '');
+const draft = computed({
+  get: () => drafts.get(draftKey.value) ?? '',
+  set: (value: string) => { if (draftKey.value) drafts.set(draftKey.value, value); },
+});
+const retrying = computed(() => Boolean(pending.value));
+const canSend = computed(() => ready.value && !sending.value
+  && (retrying.value || (!currentRun.value && Boolean(draft.value.trim()))));
+const switchingServer = computed(() => Boolean(agentId.value && previouslyConfiguredServer.value && previouslyConfiguredServer.value !== agent.serverId));
+const currentWorkspace = computed(() => activeAgent.value?.cwd || (activeServer.value && workspaceRoots.get(activeServer.value.id)) || '');
+const connectionLabel = computed(() => ({
+  offline: '未连接', connecting: '正在连接', online: '已连接', reconnecting: '正在重连',
+})[agentStatus.value]);
+const connecting = computed(() => loading.value || agentStatus.value === 'connecting' || agentStatus.value === 'reconnecting');
+const turns = computed(() => {
+  const data = new Map(timeline.value.runs.map((run) => [run.id, { ...run, messages: [] as typeof timeline.value.messages, tools: [] as typeof timeline.value.tools }]));
+  for (const message of timeline.value.messages) data.get(message.runId)?.messages.push(message);
+  for (const tool of timeline.value.tools) data.get(tool.runId)?.tools.push(tool);
+  return [...data.values()];
+});
+const timeFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+const title = computed(() => {
+  if (panel.value === 'agent') return agentId.value ? 'Agent 设置' : '新建 Agent';
+  if (panel.value === 'server') return serverId.value ? '编辑 Compute' : '添加 Compute';
+  return accessMode.value === 'import' ? '导入 Agent' : '连接 Compute';
+});
+
+function computeName(id: string | null) {
+  return servers.value.find((item) => item.id === id)?.name ?? '';
+}
+
+function computeStatus(id: string) {
+  return attemptingServer.value === id ? status.value : 'offline';
+}
+
+function navigate(next: Page) {
+  if (page.value === 'chats' && scrollArea.value) scrollTop = scrollArea.value.scrollTop;
+  page.value = next;
+  sidebar.value = false;
+  if (next === 'chats') void nextTick(() => {
+    if (pinnedToBottom.value) scrollLatest();
+    else if (scrollArea.value) scrollArea.value.scrollTop = scrollTop;
+  });
+}
+
+function scrollLatest(behavior: ScrollBehavior = 'instant') {
+  if (scrollArea.value) scrollArea.value.scrollTo({ top: scrollArea.value.scrollHeight, behavior });
+}
+function updateScroll() {
+  const el = scrollArea.value;
+  if (el) pinnedToBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 74;
+}
+watch(draftKey, () => { pinnedToBottom.value = true; void nextTick(() => scrollLatest()); });
+watch(() => timeline.value.lastSeq, () => { if (pinnedToBottom.value) void nextTick(() => scrollLatest()); });
+
+function openPanel(next: Panel) {
+  panel.value = next;
+  dialogError.value = '';
+  void nextTick(() => {
+    if (!dialog.value || panel.value !== next) return;
+    if (!dialog.value.open) dialog.value.showModal();
+    dialog.value.querySelector<HTMLElement>('[data-initial-focus]')?.focus();
+  });
+}
+
+function editAgent(id?: string) {
+  const item = agents.value.find((candidate) => candidate.id === id);
+  agentId.value = item?.id;
+  agentHasAdvanced.value = Boolean(item && (item.cwd || item.mode !== 'read-only'));
+  previouslyConfiguredServer.value = item?.serverId ?? null;
+  Object.assign(agent, item ? {
+    name: item.name, backend: item.backend, serverId: item.serverId, cwd: item.cwd,
+    instructions: item.instructions, mode: item.mode,
+  } : emptyAgent);
+  sidebar.value = false;
+  openPanel('agent');
+}
+
+function newAgent() {
+  navigate('agents');
+  editAgent();
+}
+
+function editServer(item?: ServerProfile, back: 'agent' | 'compute' = 'compute') {
+  serverId.value = item?.id;
+  serverBack.value = back;
+  Object.assign(server, item ? {
+    name: item.name, host: item.host, username: item.username, sshPort: item.sshPort, hostPort: item.hostPort,
+    identityFile: item.identityFile, forwardedPort: item.forwardedPort,
+  } : emptyServer);
+  openPanel('server');
+}
+
+function closeDialog() {
+  if (!saving.value) {
+    accessToken.value = '';
+    dialog.value?.close();
+  }
+}
+
+function saveAgent() {
+  try {
+    orbit.saveAgent({ ...agent }, agentId.value);
+    if (!agentId.value) agentSearch.value = '';
+    closeDialog();
+  } catch (cause) { dialogError.value = messageFor(cause); }
+}
+
+function saveServer() {
+  try {
+    const id = orbit.saveServer({ ...server }, serverId.value);
+    if (serverBack.value === 'agent' && id !== agent.serverId) {
+      agent.serverId = id;
+      agent.cwd = '';
+    }
+    if (serverBack.value === 'agent') openPanel('agent');
+    else closeDialog();
+  } catch (cause) { dialogError.value = messageFor(cause); }
+}
+
+function access(item: ServerProfile, mode: AccessMode = 'chat') {
+  accessTarget.value = item;
+  accessMode.value = mode;
+  accessToken.value = '';
+  openPanel('access');
+}
+
+async function useCompute(item: ServerProfile, mode: 'connect' | 'import') {
+  const token = tokens.get(item.id);
+  if (!token) {
+    access(item, mode);
+    return;
+  }
+  try {
+    await orbit.authorize(item, token, mode === 'import');
+    if (mode === 'import') navigate('chats');
+  } catch (cause) { error.value = messageFor(cause); }
+}
+
+function connectAgent() {
+  if (!activeServer.value) {
+    editAgent(activeAgent.value?.id);
+    return;
+  }
+  if (tokens.has(activeServer.value.id)) void orbit.select(activeAgent.value?.id, true);
+  else access(activeServer.value);
+}
+
+async function connect() {
+  if (!accessTarget.value) return;
+  saving.value = true;
+  dialogError.value = '';
+  try {
+    await orbit.authorize(accessTarget.value, accessToken.value, accessMode.value === 'import');
+    if (accessMode.value === 'import') navigate('chats');
+    accessToken.value = '';
+    dialog.value?.close();
+  } catch (cause) { dialogError.value = messageFor(cause); }
+  finally { saving.value = false; }
+}
+
+async function send() {
+  if (!canSend.value || !draftKey.value) return;
+  const key = draftKey.value;
+  const text = draft.value;
+  pinnedToBottom.value = true;
+  try {
+    if (await orbit.send(text) && drafts.get(key) === text) drafts.delete(key);
+  } catch (cause) { error.value = messageFor(cause); }
+}
+
+function composerKey(event: KeyboardEvent) {
+  if (event.key !== 'Enter' || event.isComposing || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  void send();
+}
+
+async function stop() {
+  try { await orbit.cancel(); }
+  catch (cause) { error.value = messageFor(cause); }
+}
+
+function select(id: string) {
+  navigate('chats');
+  if (id !== activeAgent.value?.id) void orbit.select(id);
+}
+</script>
+
+<template>
+  <div class="orbit-app">
+    <header class="app-bar">
+      <div class="brand">
+        <div class="brand-mark"><Orbit :size="19" :stroke-width="1.8" /></div>
+        <span>Orbit</span>
+      </div>
+    </header>
+
+    <nav class="app-nav" aria-label="一级导航">
+      <button v-for="item in pages" :key="item.id" type="button" class="nav-item"
+        :class="{ 'nav-item--active': page === item.id }" :aria-current="page === item.id ? 'page' : undefined" @click="navigate(item.id)">
+        <component :is="item.icon" :size="21" :stroke-width="1.8" />
+        <span>{{ item.label }}</span>
+      </button>
+    </nav>
+
+    <button v-if="page === 'chats' && sidebar" class="sidebar-backdrop" aria-label="关闭会话列表" @click="sidebar = false"></button>
+    <aside v-if="page === 'chats'" class="sidebar" :class="{ 'sidebar--open': sidebar }">
+      <section class="conversations" aria-label="Agent 私聊">
+        <div class="list-heading">
+          <h2>私聊 <span v-if="agents.length">{{ agents.length }}</span></h2>
+          <button type="button" class="icon-button" aria-label="新建 Agent" title="新建 Agent" @click="newAgent"><Plus :size="18" /></button>
+        </div>
+        <nav v-if="agents.length" class="agent-list" aria-label="会话列表">
+          <button v-for="item in agents" :key="item.id" type="button" class="agent" :class="{ selected: activeAgent?.id === item.id }"
+            :aria-current="activeAgent?.id === item.id ? 'true' : undefined" @click="select(item.id)">
+            <span class="agent-avatar"><Bot :size="18" :stroke-width="1.8" /></span>
+            <span class="agent-copy">
+              <strong>{{ item.name }}</strong>
+              <small>{{ computeName(item.serverId) || '待配置 Compute' }}</small>
+            </span>
+          </button>
+        </nav>
+        <p v-else class="empty-list">还没有私聊</p>
+      </section>
+
+    </aside>
+
+    <main v-if="page === 'chats'" class="workspace">
+      <header class="workspace-header">
+        <button type="button" class="icon-button menu-toggle" aria-label="打开会话列表" @click="sidebar = true"><Menu :size="22" /></button>
+        <template v-if="activeAgent">
+          <div class="header-avatar"><Bot :size="21" /></div>
+          <div class="header-title">
+            <h1>{{ activeAgent.name }}</h1>
+            <p>
+              <span v-if="activeServer" class="connection-label" :title="connectionLabel"><i :class="agentStatus"></i>{{ activeServer.name }}</span>
+              <span v-else>待配置 Compute</span>
+              <span class="header-divider">·</span>
+              <span>Codex CLI</span>
+              <span v-if="currentWorkspace" :title="currentWorkspace" class="workspace-path"><Folder :size="13" /><span>{{ currentWorkspace }}</span></span>
+            </p>
+          </div>
+          <span class="mode"><LockKeyhole v-if="activeAgent.mode === 'read-only'" :size="13" /><Terminal v-else :size="13" />
+            {{ activeAgent.mode === 'read-only' ? '只读' : '可写工作目录' }}
+          </span>
+          <button type="button" class="icon-button" aria-label="Agent 设置" title="Agent 设置" @click="editAgent(activeAgent.id)"><Settings2 :size="19" /></button>
+        </template>
+        <div v-else class="header-title"><h1>聊天</h1></div>
+      </header>
+
+      <div v-if="error && !dialog?.open" class="banner" role="status">
+        <CircleAlert :size="17" /><span>{{ error }}</span>
+        <button class="icon-button" type="button" aria-label="关闭提示" @click="error = ''"><X :size="15" /></button>
+      </div>
+
+      <div v-if="!activeAgent" class="intro">
+        <div class="orbit-illustration" aria-hidden="true">
+          <i></i><i></i><i></i><span><Orbit :size="50" :stroke-width="1.35" /></span>
+        </div>
+        <h2>创建你的第一个 Agent</h2>
+        <p>每个 Agent 都有自己的私聊。</p>
+        <button type="button" class="primary" @click="newAgent"><Plus :size="17" />新建 Agent<ArrowRight :size="16" /></button>
+        <button type="button" class="import-link" @click="navigate('compute')">导入已有 Agent</button>
+      </div>
+
+      <template v-else>
+        <div ref="scrollArea" class="message-scroll" @scroll.passive="updateScroll">
+          <div v-if="!turns.length && connecting" class="chat-empty" role="status"><span class="pulse"></span>{{ agentStatus === 'reconnecting' ? '正在重连' : '正在打开私聊' }}</div>
+          <div v-else-if="!turns.length" class="chat-empty">
+            <span class="chat-empty-icon"><MessageCircle :size="23" /></span>
+            <h2>给 {{ activeAgent.name }} 发条消息</h2>
+            <p v-if="ready">任务会在选定的远程目录中执行。</p>
+            <p v-else>{{ activeServer ? '连接后即可开始私聊。' : '选择一台 Compute 来运行此 Agent。' }}</p>
+            <button v-if="!ready" type="button" class="primary" @click="connectAgent">{{ activeServer ? '连接 Agent' : '配置 Compute' }}<ArrowRight :size="16" /></button>
+          </div>
+          <div v-else class="message-list">
+            <section v-for="turn in turns" :key="turn.id" class="turn">
+              <template v-for="message in turn.messages" :key="message.id">
+                <div v-if="message.role === 'user'" class="user-message">
+                  <div class="user-bubble">{{ message.text }}</div><time :datetime="message.createdAt">{{ timeFormat.format(new Date(message.createdAt)) }}</time>
+                </div>
+                <div v-else class="assistant-message">
+                  <span class="agent-avatar"><Bot :size="18" :stroke-width="1.8" /></span>
+                  <div class="assistant-content">
+                    <div class="sender"><strong>{{ activeAgent.name }}</strong><time :datetime="message.createdAt">{{ timeFormat.format(new Date(message.createdAt)) }}</time></div>
+                    <div v-if="turn.tools.length" class="tools">
+                      <div v-for="tool in turn.tools" :key="tool.id" class="tool" :class="tool.state">
+                        <Terminal :size="15" /><code :title="tool.label">{{ tool.label }}</code>
+                        <Check v-if="tool.state === 'completed'" :size="15" />
+                        <CircleAlert v-else-if="tool.state === 'failed'" :size="15" />
+                        <span v-else class="pulse"></span>
+                      </div>
+                    </div>
+                    <div v-if="message.text" class="assistant-text">{{ message.text }}</div>
+                    <div v-if="turn.state === 'running'" class="running"><span class="pulse"></span>{{ message.text ? '正在回复' : '正在远端执行' }}</div>
+                    <p v-else-if="turn.error || turn.state === 'interrupted'" class="turn-error">{{ turn.error || '回合已停止。' }}</p>
+                    <p v-else-if="!message.text" class="running">回合已完成。</p>
+                  </div>
+                </div>
+              </template>
+            </section>
+          </div>
+        </div>
+
+        <div v-if="ready || turns.length" class="composer-area">
+          <button v-if="!pinnedToBottom" class="icon-button latest" type="button" aria-label="跳到最新消息" @click="scrollLatest('smooth')"><ArrowDown :size="18" /></button>
+          <div v-if="!ready" class="offline-composer">
+            <span>{{ connecting ? '正在连接 Agent…' : 'Agent 未连接' }}</span>
+            <button v-if="!connecting" type="button" class="secondary" @click="connectAgent">连接 Agent</button>
+          </div>
+          <form v-else class="composer" @submit.prevent="send">
+            <textarea v-model="draft" aria-label="消息" :placeholder="'发消息给 ' + activeAgent.name + '…'"
+              :disabled="retrying" rows="2" maxlength="32000" @keydown="composerKey"></textarea>
+            <div class="composer-controls">
+              <span v-if="retrying">此消息待确认，可重新发送</span>
+              <span v-else>Enter 发送 · Shift + Enter 换行</span>
+              <button v-if="currentRun && !retrying" class="send stop" type="button" aria-label="停止当前回合" title="停止当前回合" @click="stop"><CircleStop :size="19" /></button>
+              <button v-else class="send" type="submit" :aria-label="retrying ? '重新发送' : '发送消息'" :title="retrying ? '重新发送' : '发送消息'" :disabled="!canSend"><ArrowUp :size="20" /></button>
+            </div>
+          </form>
+        </div>
+      </template>
+    </main>
+
+    <main v-else class="management" :aria-label="page === 'agents' ? 'Agent 管理' : 'Compute 管理'">
+      <header class="workspace-header management-header">
+        <div class="management-title">
+          <h1>{{ page === 'agents' ? 'Agents' : 'Compute' }}</h1>
+          <span class="management-count">{{ page === 'agents' ? agents.length + ' 个 Agent' : servers.length + ' 台机器' }}</span>
+        </div>
+        <button v-if="page === 'agents'" type="button" class="primary" @click="newAgent"><Plus :size="17" />新建 Agent</button>
+        <button v-else type="button" class="primary" @click="editServer()"><Plus :size="17" />添加 Compute</button>
+      </header>
+
+      <div v-if="error && !dialog?.open" class="banner" role="status">
+        <CircleAlert :size="17" /><span>{{ error }}</span>
+        <button class="icon-button" type="button" aria-label="关闭提示" @click="error = ''"><X :size="15" /></button>
+      </div>
+
+      <div class="management-scroll">
+        <template v-if="page === 'agents'">
+          <label v-if="agents.length" class="search-field">
+            <Search :size="17" /><input v-model="agentSearch" type="search" aria-label="搜索 Agent" placeholder="搜索 Agent" />
+          </label>
+          <div v-if="!agents.length" class="management-empty">
+            <span class="directory-icon"><Bot :size="27" :stroke-width="1.65" /></span>
+            <h2>还没有 Agent</h2>
+            <p>创建后，Agent 会出现在聊天页的私聊列表。</p>
+          </div>
+          <p v-else-if="!visibleAgents.length" class="no-results" role="status">找不到匹配的 Agent。</p>
+          <ul v-else class="directory-list" aria-label="全部 Agents">
+            <li v-for="item in visibleAgents" :key="item.id" class="directory-card">
+              <div class="directory-card-head">
+                <span class="directory-icon"><Bot :size="23" :stroke-width="1.7" /></span>
+                <div class="directory-identity">
+                  <h2 :title="item.name">{{ item.name }}</h2>
+                  <span class="directory-meta">Codex CLI</span>
+                </div>
+                <button type="button" class="icon-button" :aria-label="'编辑 ' + item.name" title="Agent 设置" @click="editAgent(item.id)"><Settings2 :size="17" /></button>
+              </div>
+              <p v-if="item.instructions" class="agent-description">{{ item.instructions }}</p>
+              <div class="directory-card-foot">
+                <span class="directory-meta compute-meta" :title="computeName(item.serverId)"><Monitor :size="15" />{{ computeName(item.serverId) || '待配置 Compute' }}</span>
+                <button type="button" class="secondary compact" :aria-label="'打开 ' + item.name + ' 的私聊'" @click="select(item.id)"><MessageCircle :size="15" />私聊</button>
+              </div>
+            </li>
+          </ul>
+        </template>
+
+        <template v-else>
+          <div v-if="!servers.length" class="management-empty">
+            <span class="directory-icon compute-icon"><Monitor :size="27" :stroke-width="1.65" /></span>
+            <h2>还没有 Compute</h2>
+            <p>添加已运行 Orbit Host 的机器，供 Agent 通过 SSH 使用。</p>
+          </div>
+          <ul v-else class="directory-list" aria-label="全部 Compute">
+            <li v-for="item in servers" :key="item.id" class="directory-card">
+              <div class="directory-card-head">
+                <span class="directory-icon compute-icon"><Monitor :size="23" :stroke-width="1.7" /></span>
+                <div class="directory-identity">
+                  <h2 :title="item.name">{{ item.name }}</h2>
+                  <span class="directory-meta endpoint" :title="serverAddress(item, native)">{{ serverAddress(item, native) }}</span>
+                </div>
+                <button type="button" class="icon-button" :aria-label="'编辑 ' + item.name" title="编辑 Compute" @click="editServer(item)"><Settings2 :size="17" /></button>
+              </div>
+              <div class="compute-details">
+                <span class="connection-label"><i :class="computeStatus(item.id)"></i>{{ {
+                  offline: '未连接', connecting: '正在连接', online: '已连接', reconnecting: '正在重连',
+                }[computeStatus(item.id)] }}</span>
+                <span class="directory-meta">{{ agents.filter((agent) => agent.serverId === item.id).length }} 个 Agent</span>
+              </div>
+              <div class="directory-card-foot compute-actions">
+                <button v-if="computeStatus(item.id) !== 'offline'" type="button" class="secondary compact" @click="orbit.disconnect">断开</button>
+                <button v-else type="button" class="secondary compact" :aria-label="'连接 ' + item.name" @click="useCompute(item, 'connect')">连接</button>
+                <button type="button" class="secondary compact" :aria-label="'从 ' + item.name + ' 导入 Agent'" :disabled="computeStatus(item.id) === 'connecting'" @click="useCompute(item, 'import')"><Download :size="15" />导入 Agent</button>
+              </div>
+            </li>
+          </ul>
+        </template>
+      </div>
+    </main>
+
+    <dialog ref="dialog" :class="{ 'agent-dialog': panel === 'agent' }" aria-labelledby="dialog-title" @cancel.prevent="closeDialog">
+      <div class="dialog-header">
+        <div class="dialog-icon"><component :is="panel === 'agent' ? Bot : Monitor" :size="23" /></div>
+        <div><h2 id="dialog-title">{{ title }}</h2></div>
+        <button type="button" class="icon-button" aria-label="关闭" :disabled="saving" @click="closeDialog"><X :size="19" /></button>
+      </div>
+
+      <form v-if="panel === 'agent'" class="form" @submit.prevent="saveAgent">
+        <div class="server-picker">
+          <label><span id="agent-compute-label">Compute</span><select v-model="agent.serverId" aria-labelledby="agent-compute-label" @change="agent.cwd = ''">
+            <option :value="null">稍后选择</option>
+            <option v-for="item in servers" :key="item.id" :value="item.id">{{ item.name }}</option>
+          </select></label>
+          <button type="button" class="secondary" @click="editServer(undefined, 'agent')"><Plus :size="15" />添加</button>
+        </div>
+        <p v-if="switchingServer" class="form-hint">切回原 Compute 即可继续之前的私聊。</p>
+        <label>Agent 名称<input v-model="agent.name" data-initial-focus placeholder="例如 项目助手" required maxlength="80" /></label>
+        <label><span><span id="agent-role-label">角色说明</span> <small id="agent-role-hint">可选，作为 Agent 的指令</small></span><textarea v-model="agent.instructions" aria-labelledby="agent-role-label" aria-describedby="agent-role-hint" rows="3" maxlength="8000" placeholder="角色、职责或工作要求"></textarea></label>
+        <label><span id="agent-harness-label">Harness 后端</span><select v-model="agent.backend" aria-labelledby="agent-harness-label"><option value="codex">Codex CLI</option></select></label>
+        <details class="advanced-settings" :open="agentHasAdvanced">
+          <summary>高级设置</summary>
+          <div class="advanced-fields">
+            <label>远程工作目录<input v-model="agent.cwd" :placeholder="(agent.serverId && workspaceRoots.get(agent.serverId)) || '使用 Compute 的工作根目录'" spellcheck="false" maxlength="2048" /></label>
+            <label><span id="agent-mode-label">执行权限</span><select v-model="agent.mode" aria-labelledby="agent-mode-label"><option value="read-only">只读</option><option value="workspace-write">可写入工作目录</option></select></label>
+          </div>
+        </details>
+        <p v-if="dialogError" class="form-error" role="alert">{{ dialogError }}</p>
+        <div class="dialog-actions">
+          <button type="button" class="secondary" @click="closeDialog">取消</button>
+          <button class="primary" type="submit">{{ agentId ? '保存设置' : '创建 Agent' }}<ChevronRight :size="17" /></button>
+        </div>
+      </form>
+
+      <form v-else-if="panel === 'server'" class="form" @submit.prevent="saveServer">
+        <label>Compute 名称<input v-model="server.name" data-initial-focus placeholder="例如 开发服务器" maxlength="80" /></label>
+        <template v-if="native">
+          <div class="two-fields">
+            <label>SSH 主机<input v-model="server.host" placeholder="192.168.1.10" required spellcheck="false" /></label>
+            <label>SSH 用户名<input v-model="server.username" placeholder="ubuntu" required spellcheck="false" /></label>
+          </div>
+          <div class="two-fields">
+            <label>SSH 端口<input v-model.number="server.sshPort" type="number" required min="1" max="65535" /></label>
+            <label>Orbit Host 端口<input v-model.number="server.hostPort" type="number" required min="1" max="65535" /></label>
+          </div>
+          <label>SSH 密钥路径 <small>可选</small><input v-model="server.identityFile" placeholder="使用 OpenSSH 默认密钥或 ssh-agent" spellcheck="false" /></label>
+        </template>
+        <label v-else>本地 SSH 转发端口<input v-model.number="server.forwardedPort" type="number" required min="1" max="65535" /></label>
+        <p v-if="dialogError" class="form-error" role="alert">{{ dialogError }}</p>
+        <div class="dialog-actions">
+          <button v-if="serverBack === 'agent'" type="button" class="secondary" @click="openPanel('agent')"><ChevronLeft :size="16" />返回</button>
+          <button v-else type="button" class="secondary" @click="closeDialog">取消</button>
+          <button class="primary" type="submit">保存 Compute<ChevronRight :size="17" /></button>
+        </div>
+      </form>
+
+      <form v-else class="form" @submit.prevent="connect">
+        <p v-if="accessTarget" class="form-hint"><strong>{{ accessTarget.name }}</strong> · {{ serverAddress(accessTarget, native) }}</p>
+        <label>Host 访问令牌<input v-model="accessToken" data-initial-focus type="password" autocomplete="off" required minlength="32" /></label>
+        <p v-if="dialogError" class="form-error" role="alert">{{ dialogError }}</p>
+        <div class="dialog-actions">
+          <button type="button" class="secondary" :disabled="saving" @click="closeDialog">取消</button>
+          <button class="primary" type="submit" :disabled="saving">{{ saving ? '正在连接…' : '连接' }}<ChevronRight :size="17" /></button>
+        </div>
+      </form>
+    </dialog>
+  </div>
+</template>
