@@ -232,3 +232,10 @@ dialog::backdrop { background: #211f1a55; backdrop-filter: blur(2px); }
   .management-header .primary { font-size: 11px; min-height: 33px; padding-inline: 7px; }
   .workspace-header .mode { display: none; }
 }
+
+.account-menu { margin-inline-start: auto; display: flex; align-items: center; min-width: 0; gap: 8px; font-size: 13px; }
+.account-menu strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-screen { height: 100%; overflow-y: auto; display: grid; place-items: safe center; padding: 24px; background: var(--side); }
+.account-card { width: min(100%, 390px); padding: 26px; background: var(--paper); border: 1px solid var(--line); border-radius: 16px; }
+.account-card h1 { font-size: 22px; margin: 24px 0 17px; }
+.account-card .form { padding: 0; }

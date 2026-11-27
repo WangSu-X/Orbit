@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {
   ArrowDown, ArrowRight, ArrowUp, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, CircleStop,
-  Download, Folder, LockKeyhole, Menu, MessageCircle, Monitor, Orbit, Plus, Search, Settings2, Terminal, X,
+  Download, Folder, LockKeyhole, LogOut, Menu, MessageCircle, Monitor, Orbit, Plus, Search, Settings2, Terminal, X,
 } from 'lucide-vue-next';
 import { computed, nextTick, reactive, ref, watch } from 'vue';
 import { emptyAgent, emptyServer, normalizeServerAddress, serverAddress } from './catalog';
@@ -10,7 +10,9 @@ import type { CodexSession } from '@orbit/host/protocol';
 import { messageFor, useOrbit } from './orbit';
 import MarkdownMessage from './MarkdownMessage.vue';
 
-const orbit = useOrbit();
+const props = defineProps<{ accountId: string; username: string }>();
+const emit = defineEmits<{ signOut: [] }>();
+const orbit = useOrbit(props.accountId);
 const {
   servers, agents, activeAgent, activeServer, agentStatus, ready, error, timeline, currentRun,
   loading, sending, pending, workspaceRoots, computeStatus, computeErrors, passwordMinimums,
@@ -394,6 +396,10 @@ function select(id: string) {
       <div class="brand">
         <div class="brand-mark"><Orbit :size="19" :stroke-width="1.8" /></div>
         <span>Orbit</span>
+      </div>
+      <div class="account-menu">
+        <strong :title="username">{{ username }}</strong>
+        <button class="icon-button" type="button" aria-label="退出登录" title="退出登录" @click="emit('signOut')"><LogOut :size="17" /></button>
       </div>
     </header>
 

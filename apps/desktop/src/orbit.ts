@@ -35,9 +35,9 @@ type Link = ReturnType<typeof rpcLink> & {
 };
 type Status = 'offline' | 'connecting' | 'online' | 'reconnecting';
 
-export function useOrbit() {
-  const catalog = reactive(loadCatalog());
-  watch(catalog, () => saveCatalog(catalog), { deep: true, flush: 'sync' });
+export function useOrbit(accountId: string) {
+  const catalog = reactive(loadCatalog(accountId));
+  watch(catalog, () => saveCatalog(accountId, catalog), { deep: true, flush: 'sync' });
   const servers = computed(() => catalog.servers);
   const agents = computed(() => catalog.agents);
   const activeAgent = computed(() => agents.value.find(({ id }) => id === catalog.selectedId));
@@ -534,12 +534,9 @@ export function useOrbit() {
     const items = await link.rpc.agents.list.query(undefined, { signal: AbortSignal.timeout(6500) });
     if (links.get(server.id) !== link) return;
     importAgents(server.id, items);
-    let previous: string | null = null;
-    try { previous = localStorage.getItem('orbit.active-conversation'); }
-    catch { /* A previous selection is optional. */ }
     const available = agents.value.filter((item) => item.serverId === server.id && item.chats[server.id]);
     const first = available.find((item) => item.id === activeAgent.value?.id)
-      ?? available.find((item) => item.chats[server.id].conversationId === previous) ?? available[0];
+      ?? available.find((item) => item.chats[server.id].conversationId === catalog.legacyConversation) ?? available[0];
     if (!first) throw new Error('这台服务器没有可以导入的 Agent。');
     await select(first.id, first.id === activeAgent.value?.id);
   }

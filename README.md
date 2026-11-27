@@ -80,16 +80,18 @@ docker run --rm --pull=never --network host \
 
 ## 连接桌面客户端
 
+首次打开客户端时，注册一个本机账户。账户和对应的 Agent、Compute 配置保存在当前设备，登录后加载对应配置。连接 Compute 时使用对应的 Host 密码。
+
 1. 打开「Compute」，点「添加 Compute」，输入服务器地址和密码。可以连接多台 Compute，每张卡片显示各自的连接状态。
 2. 在「Agents」里新建 Agent，选择一台 Compute。可在「高级设置」中选择工作目录和执行权限。默认使用 Compute 的工作根目录，权限为只读。
-3. 在私聊发送消息。短暂断线后客户端会续接事件。重开客户端后要再次输入密码。连接已有 Host 时，选择「导入 Agent」可继续已有的聊天。
+3. 在私聊发送消息。短暂断线后客户端会续接事件。重开客户端后要重新登录，并再次输入 Host 密码。连接已有 Host 时，选择「导入 Agent」可继续已有的聊天。
 4. 连接后，可以在对应 Compute 卡片上点「修改密码」。当前客户端用新密码重连，其他客户端需重新输入。
 
 在私聊顶部可以切换 Session、新建 Session，或打开这台 Compute 工作根目录下已有的 Codex 会话。初次打开显示最近十条消息，上滑可加载更早记录。接入的会话先进入监看，选择「继续对话」后可以发送。独立 Codex 进程的历史按已保存的记录定期刷新，Orbit 发起的回合实时显示。
 
 个人 Host 可以设置 `ORBIT_CODEX_SESSION_SCOPE=account`，让通过 Host 认证的客户端查找同一 Codex 账号下未归档的 CLI、编辑器和其他顶层会话。默认值 `workspace` 只查找 Host 工作根目录内的会话。工作根目录之外或目录已不存在的会话仅供查看历史。`ORBIT_WORKSPACE_ROOT` 继续限制 Agent 可使用的工作目录。
 
-升级旧版本时，客户端继续使用原有的 Compute 和 Agent 记录。旧桌面端的 SSH 主机名和 Host 端口会转换成直接连接地址。升级并启用远端监听后，即可用服务器密码连接这些 Host。
+升级旧版本时，首次注册的本机账户会接收原有的 Compute 和 Agent 记录。旧桌面端的 SSH 主机名和 Host 端口会转换成直接连接地址。升级并启用远端监听后，即可用服务器密码连接这些 Host。
 
 桌面应用依赖 Node.js 24 LTS、pnpm 11、Rust 和当前系统的 Tauri 构建环境。macOS 开发和打包命令：
 
