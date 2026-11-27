@@ -82,12 +82,29 @@ button svg, span svg, p svg { flex: none; }
 .message-list { width: min(100%, 790px); margin: 0 auto; padding: 29px 28px 8px; min-width: 0; }
 .turn { margin-bottom: 29px; }
 .user-message { display: flex; flex-direction: column; align-items: end; gap: 5px; margin-bottom: 19px; }
-.user-bubble { padding: 12px 15px; border-radius: 15px 15px 3px 15px; background: #eee8da; max-width: min(92%, 620px); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.55; }
+.user-bubble { padding: 12px 15px; border-radius: 15px 15px 3px 15px; background: #eee8da; max-width: min(92%, 620px); overflow-wrap: anywhere; font-size: 14px; line-height: 1.55; }
 time { color: var(--muted); font-size: 10px; }
 .assistant-message { display: flex; align-items: flex-start; gap: 10px; }
 .assistant-content { flex: 1; min-width: 0; padding-top: 4px; }
 .sender { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; overflow-wrap: anywhere; margin-bottom: 6px; font-size: 13px; }
-.assistant-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.7; }
+.assistant-text { overflow-wrap: anywhere; font-size: 14px; line-height: 1.7; }
+.markdown-message { min-width: 0; overflow-wrap: anywhere; }
+.markdown-message > :first-child { margin-top: 0; }
+.markdown-message > :last-child { margin-bottom: 0; }
+.markdown-message :is(p, ul, ol, blockquote, pre, table) { margin-block: .65em; }
+.markdown-message :is(h1, h2, h3, h4, h5, h6) { margin-block: .85em .35em; line-height: 1.35; }
+.markdown-message h1 { font-size: 1.4em; }
+.markdown-message h2 { font-size: 1.25em; }
+.markdown-message :is(h3, h4, h5, h6) { font-size: 1.1em; }
+.markdown-message :is(ul, ol) { padding-inline-start: 1.65em; }
+.markdown-message blockquote { margin-inline: 0; padding-inline-start: .9em; border-inline-start: 3px solid #d6c9b7; color: var(--muted); }
+.markdown-message a { color: var(--accent); }
+.markdown-message code { padding: .12em .3em; border-radius: 4px; background: #ede9df; }
+.markdown-message pre { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: #f3f0e8; white-space: pre-wrap; }
+.markdown-message pre code { padding: 0; background: none; }
+.markdown-message table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+.markdown-message :is(th, td) { border: 1px solid #d9d2c4; padding: .38em .6em; text-align: start; }
+.markdown-message th { background: #eee9de; }
 .tools { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; margin: 6px 0 10px; }
 .tool { width: fit-content; max-width: 100%; display: flex; align-items: center; gap: 8px; color: var(--muted); background: #f3f0e8; border: 1px solid var(--line); border-radius: 7px; padding: 5px 8px; }
 .tool svg { flex: none; }

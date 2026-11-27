@@ -8,6 +8,7 @@ import { emptyAgent, emptyServer, serverAddress } from './catalog';
 import type { ServerProfile } from './catalog';
 import type { CodexSession } from '@orbit/host/protocol';
 import { messageFor, useOrbit } from './orbit';
+import MarkdownMessage from './MarkdownMessage.vue';
 
 const orbit = useOrbit();
 const {
@@ -454,7 +455,7 @@ function select(id: string) {
             <section v-for="turn in turns" :key="turn.id" class="turn">
               <template v-for="message in turn.messages" :key="message.id">
                 <div v-if="message.role === 'user'" class="user-message" :data-message-id="message.id">
-                  <div class="user-bubble">{{ message.text }}</div><time :datetime="message.createdAt">{{ timeFormat.format(new Date(message.createdAt)) }}</time>
+                  <MarkdownMessage class="user-bubble" :text="message.text" /><time :datetime="message.createdAt">{{ timeFormat.format(new Date(message.createdAt)) }}</time>
                 </div>
                 <div v-else class="assistant-message" :data-message-id="message.id">
                   <span class="agent-avatar"><Bot :size="18" :stroke-width="1.8" /></span>
@@ -468,7 +469,7 @@ function select(id: string) {
                         <span v-else class="pulse"></span>
                       </div>
                     </div>
-                    <div v-if="message.text" class="assistant-text">{{ message.text }}</div>
+                    <MarkdownMessage v-if="message.text" class="assistant-text" :text="message.text" />
                     <div v-if="turn.state === 'running'" class="running"><span class="pulse"></span>{{ message.text ? '正在回复' : '正在远端执行' }}</div>
                     <p v-else-if="turn.error || turn.state === 'interrupted'" class="turn-error">{{ turn.error || '回合已停止。' }}</p>
                     <p v-else-if="!message.text" class="running">回合已完成。</p>
