@@ -57,6 +57,9 @@ export class OrbitStore {
       );
       CREATE INDEX IF NOT EXISTS conversation_events ON events(conversation_id, seq);
     `);
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('agents') WHERE name = 'deleted_at'").get()) {
+      this.db.exec('ALTER TABLE agents ADD COLUMN deleted_at TEXT');
+    }
     this.migrateSessions();
     for (const run of this.db.prepare("SELECT id, session_id AS sessionId FROM runs WHERE state = 'running' AND external = 0").all() as { id: string; sessionId: string }[]) {
       this.finish(run.sessionId, run.id, 'interrupted', 'Host 重启时此回合仍在执行。');
@@ -110,24 +113,34 @@ export class OrbitStore {
   }
 
   listAgents(): Agent[] {
-    return this.db.prepare('SELECT id, conversation_id AS conversationId, name, cwd, instructions, mode, created_at AS createdAt FROM agents ORDER BY created_at DESC').all() as Agent[];
+    return this.db.prepare('SELECT id, conversation_id AS conversationId, name, cwd, instructions, mode, created_at AS createdAt FROM agents WHERE deleted_at IS NULL ORDER BY created_at DESC').all() as Agent[];
   }
 
   agent(conversationId: string) {
-    return this.db.prepare('SELECT id, conversation_id AS conversationId, name, cwd, instructions, mode, created_at AS createdAt FROM agents WHERE conversation_id = ?').get(conversationId) as Agent | undefined;
+    return this.db.prepare('SELECT id, conversation_id AS conversationId, name, cwd, instructions, mode, created_at AS createdAt FROM agents WHERE conversation_id = ? AND deleted_at IS NULL').get(conversationId) as Agent | undefined;
   }
 
   agentById(id: string): Agent | undefined {
-    return this.db.prepare('SELECT id, conversation_id AS conversationId, name, cwd, instructions, mode, created_at AS createdAt FROM agents WHERE id = ?').get(id) as Agent | undefined;
+    return this.db.prepare('SELECT id, conversation_id AS conversationId, name, cwd, instructions, mode, created_at AS createdAt FROM agents WHERE id = ? AND deleted_at IS NULL').get(id) as Agent | undefined;
   }
 
   createAgent(input: Pick<Agent, 'name' | 'cwd' | 'instructions' | 'mode'>, clientAgentId?: string): Agent {
     const agent = { ...input, id: clientAgentId ?? randomUUID(), conversationId: randomUUID(), createdAt: new Date().toISOString() };
     this.db.transaction(() => {
-      this.db.prepare('INSERT INTO agents VALUES (?, ?, ?, ?, ?, ?, ?, NULL)').run(agent.id, agent.conversationId, agent.name, agent.cwd, agent.instructions, agent.mode, agent.createdAt);
+      this.db.prepare('INSERT INTO agents (id, conversation_id, name, cwd, instructions, mode, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(agent.id, agent.conversationId, agent.name, agent.cwd, agent.instructions, agent.mode, agent.createdAt);
       this.createSession(agent.conversationId, agent.conversationId, '默认 Session');
     })();
     return agent;
+  }
+
+  isAgentDeleted(id: string) {
+    return Boolean(this.db.prepare('SELECT 1 FROM agents WHERE id = ? AND deleted_at IS NOT NULL').get(id));
+  }
+
+  deleteAgent(conversationId: string) {
+    this.db.prepare('UPDATE agents SET deleted_at = ? WHERE conversation_id = ? AND deleted_at IS NULL')
+      .run(new Date().toISOString(), conversationId);
+    for (const { id } of this.sessions(conversationId)) this.changes.emit(id);
   }
 
   hasActiveRun(conversationId: string): boolean {

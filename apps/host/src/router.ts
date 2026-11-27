@@ -72,6 +72,7 @@ export function createOrbitRouter({ store, password, workspaceRoot, codexSession
   }
 
   function sessionFor({ conversationId, sessionId = conversationId }: z.infer<typeof sessionScope>) {
+    agentFor(conversationId);
     const session = store.session(conversationId, sessionId);
     if (!session) throw new TRPCError({ code: 'NOT_FOUND', message: '找不到此 Channel 下的 Session。' });
     return session;
@@ -92,7 +93,7 @@ export function createOrbitRouter({ store, password, workspaceRoot, codexSession
   const router = t.router({
     health: authorized.query(() => ({
       name: 'Orbit Host', version: '0.2.0', workspaceRoot, backend: 'codex' as const,
-      agentSettings: true, passwordMinLength: password.minLength,
+      agentSettings: true, agentRemoval: true, passwordMinLength: password.minLength,
     })),
     changePassword: authorized.input(z.object({ password: z.string().max(256) })).mutation(async ({ ctx, input }) => {
       await password.change(input.password, ctx.access);
@@ -102,6 +103,9 @@ export function createOrbitRouter({ store, password, workspaceRoot, codexSession
       list: authorized.query(() => store.listAgents()),
       create: authorized.input(agentSettings.extend({ clientAgentId: z.uuid().optional() })).mutation(({ input }) => {
         const { clientAgentId, backend: _backend, ...settings } = input;
+        if (clientAgentId && store.isAgentDeleted(clientAgentId)) {
+          throw new TRPCError({ code: 'NOT_FOUND', message: '此 Agent 已删除。' });
+        }
         const existing = clientAgentId && store.agentById(clientAgentId);
         return existing || store.createAgent({ ...settings, cwd: checkedWorkspace(settings.cwd) }, clientAgentId);
       }),
@@ -113,6 +117,13 @@ export function createOrbitRouter({ store, password, workspaceRoot, codexSession
           throw new TRPCError({ code: 'CONFLICT', message: '当前回合完成后，可以更新 Agent 的执行配置。' });
         }
         store.updateAgent(conversationId, { ...settings, cwd });
+      }),
+      remove: authorized.input(conversation).mutation(({ input: { conversationId } }) => {
+        if (!store.agent(conversationId)) return;
+        if (store.hasActiveRun(conversationId)) {
+          throw new TRPCError({ code: 'CONFLICT', message: '请等待当前回合完成后再删除 Agent。' });
+        }
+        store.deleteAgent(conversationId);
       }),
     }),
     sessions: t.router({
@@ -141,6 +152,7 @@ export function createOrbitRouter({ store, password, workspaceRoot, codexSession
       attach: authorized.input(conversation.extend({ threadId: z.string().min(1).max(200) })).mutation(async ({ input }) => {
         agentFor(input.conversationId);
         const result = await codex.query('thread/read', { threadId: input.threadId, includeTurns: false });
+        agentFor(input.conversationId);
         const thread = discoverable(result.thread);
         if (!thread || thread.threadId !== input.threadId) {
           throw new TRPCError({ code: 'NOT_FOUND', message: '找不到此 Host 可访问的 Codex Session。' });
@@ -180,6 +192,7 @@ export function createOrbitRouter({ store, password, workspaceRoot, codexSession
             throw new TRPCError({ code: 'CONFLICT', message: 'Codex 正在执行此 Session，请在当前回合结束后继续。' });
           }
         }
+        agentFor(input.conversationId);
         const started = store.begin(agent.conversationId, session.id, input.clientMessageId, input.text);
         if (!started) throw new TRPCError({ code: 'CONFLICT', message: '此会话已有一个回合正在运行。' });
         if (started.duplicate) return { runId: started.runId };
@@ -216,7 +229,7 @@ export function createOrbitRouter({ store, password, workspaceRoot, codexSession
           if (active.aborted) return;
           const wake = on(store.changes, session.id, { signal: active });
           try {
-            while (!active.aborted) {
+            while (!active.aborted && store.agent(input.conversationId)) {
               const events = store.after(session.id, cursor);
               if (!events.length) {
                 if ((await wake.next()).done) return;

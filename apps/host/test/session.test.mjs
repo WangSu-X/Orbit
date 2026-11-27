@@ -123,6 +123,7 @@ test('Session history pages by visible messages, shares an attached thread, and 
     assert.equal((await caller.chat.snapshot(session)).messages.at(-1).text, 'Answer 13');
 
     const { runId } = await caller.chat.send({ ...message, continueImported: true });
+    await assert.rejects(caller.agents.remove(base), { code: 'CONFLICT' });
     await assert.rejects(caller.chat.send({
       ...other, sessionId: attached.id, clientMessageId: randomUUID(), text: 'Racing message', continueImported: true,
     }), { code: 'CONFLICT' });
@@ -163,6 +164,13 @@ test('Session history pages by visible messages, shares an attached thread, and 
       }
       await assert.rejects(authorized.agents.create({ ...agent, cwd: tmpdir() }), { code: 'BAD_REQUEST' });
     } finally { await account.stop(); }
+
+    await caller.agents.remove(base);
+    await caller.agents.remove(base);
+    assert.deepEqual((await caller.agents.list()).map(({ id }) => id), [another.id]);
+    await assert.rejects(caller.agents.create({ ...agent, clientAgentId: channel.id }), { code: 'NOT_FOUND' });
+    await assert.rejects(caller.chat.snapshot(session), { code: 'NOT_FOUND' });
+    assert.equal((await caller.chat.snapshot({ ...other, sessionId: attached.id })).messages.at(-1).text, 'A live answer');
   } finally {
     await app.stop();
     store.close();

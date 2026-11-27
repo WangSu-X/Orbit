@@ -17,7 +17,7 @@ const {
   sessions, activeSession, activeChatKey, historyLoading, externalRunning, watchOnly,
 } = orbit;
 type Page = 'chats' | 'agents' | 'compute';
-type Panel = 'agent' | 'server' | 'access' | 'password' | 'sessions';
+type Panel = 'agent' | 'remove-agent' | 'server' | 'access' | 'password' | 'sessions';
 type AccessMode = 'chat' | 'connect' | 'import';
 const pages = [
   { id: 'chats', label: '聊天', icon: MessageCircle },
@@ -83,6 +83,7 @@ const turns = computed(() => {
 const timeFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
 const title = computed(() => {
   if (panel.value === 'agent') return agentId.value ? 'Agent 设置' : '新建 Agent';
+  if (panel.value === 'remove-agent') return '删除 Agent';
   if (panel.value === 'server') return serverId.value ? '编辑 Compute' : '添加 Compute';
   if (panel.value === 'password') return '修改服务器密码';
   if (panel.value === 'sessions') return '选择 Session';
@@ -209,6 +210,17 @@ function saveAgent() {
     if (!agentId.value) agentSearch.value = '';
     closeDialog();
   } catch (cause) { dialogError.value = messageFor(cause); }
+}
+
+async function removeAgent() {
+  if (!agentId.value || saving.value) return;
+  saving.value = true;
+  dialogError.value = '';
+  try {
+    await orbit.removeAgent(agentId.value);
+    dialog.value?.close();
+  } catch (cause) { dialogError.value = messageFor(cause); }
+  finally { saving.value = false; }
 }
 
 async function saveServer() {
@@ -596,7 +608,7 @@ function select(id: string) {
 
     <dialog ref="dialog" :class="{ 'agent-dialog': panel === 'agent' }" aria-labelledby="dialog-title" @cancel.prevent="closeDialog">
       <div class="dialog-header">
-        <div class="dialog-icon"><component :is="panel === 'agent' ? Bot : Monitor" :size="23" /></div>
+        <div class="dialog-icon"><component :is="panel === 'agent' || panel === 'remove-agent' ? Bot : Monitor" :size="23" /></div>
         <div><h2 id="dialog-title">{{ title }}</h2></div>
         <button type="button" class="icon-button" aria-label="关闭" :disabled="saving" @click="closeDialog"><X :size="19" /></button>
       </div>
@@ -622,8 +634,18 @@ function select(id: string) {
         </details>
         <p v-if="dialogError" class="form-error" role="alert">{{ dialogError }}</p>
         <div class="dialog-actions">
+          <button v-if="agentId" type="button" class="secondary danger-action" @click="openPanel('remove-agent')">删除 Agent</button>
           <button type="button" class="secondary" @click="closeDialog">取消</button>
           <button class="primary" type="submit">{{ agentId ? '保存设置' : '创建 Agent' }}<ChevronRight :size="17" /></button>
+        </div>
+      </form>
+
+      <form v-else-if="panel === 'remove-agent'" class="form" @submit.prevent="removeAgent">
+        <p class="form-hint">删除「{{ agents.find(({ id }) => id === agentId)?.name }}」及其私聊入口。已有的 Codex Session 仍可通过 Session 列表查找。</p>
+        <p v-if="dialogError" class="form-error" role="alert">{{ dialogError }}</p>
+        <div class="dialog-actions">
+          <button type="button" class="secondary" data-initial-focus :disabled="saving" @click="openPanel('agent')">返回</button>
+          <button class="primary" type="submit" :disabled="saving">{{ saving ? '正在删除…' : '确认删除' }}</button>
         </div>
       </form>
 

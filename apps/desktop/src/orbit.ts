@@ -29,6 +29,7 @@ export function messageFor(error: unknown) {
 type Link = ReturnType<typeof rpcLink> & {
   password: string;
   supportsSettings: boolean;
+  supportsRemoval: boolean;
   verified: boolean;
   opening?: Promise<Link>;
 };
@@ -72,6 +73,8 @@ export function useOrbit() {
   const workspaceRoots = shallowReactive(new Map<string, string>());
 
   const links = new Map<string, Link>();
+  const creatingAgents = new Map<string, number>();
+  const removedAgents = new Set<string>();
   let selectionGeneration = 0;
   let sessionGeneration = 0;
   let subscription: { unsubscribe: () => void } | undefined;
@@ -103,6 +106,7 @@ export function useOrbit() {
 
   function importAgents(serverId: string, remoteAgents: Agent[]) {
     for (const remote of remoteAgents) {
+      if (removedAgents.has(remote.id)) continue;
       const existing = agents.value.find((item) => item.chats[serverId]?.conversationId === remote.conversationId || item.id === remote.id);
       const settings = agentSettings({ ...remote, backend: 'codex' });
       const chat = { conversationId: remote.conversationId, applied: signature(settings) };
@@ -147,6 +151,7 @@ export function useOrbit() {
         if (links.get(server.id) !== link) throw new Error('连接已取消。');
         link.verified = true;
         link.supportsSettings = Boolean(health.agentSettings);
+        link.supportsRemoval = Boolean(health.agentRemoval);
         workspaceRoots.set(server.id, health.workspaceRoot);
         passwordMinimums.set(server.id, health.passwordMinLength);
         if (items) importAgents(server.id, items);
@@ -190,7 +195,7 @@ export function useOrbit() {
           }
         },
       }),
-      password, verified: false, supportsSettings: false,
+      password, verified: false, supportsSettings: false, supportsRemoval: false,
     };
     links.set(server.id, link);
     return verifyServer(server, link, true);
@@ -276,7 +281,7 @@ export function useOrbit() {
     }
   }
 
-  async function select(id = catalog.selectedId ?? undefined, retain = false) {
+  async function select(id: string | null | undefined = catalog.selectedId, retain = false) {
     const generation = ++selectionGeneration;
     ++sessionGeneration;
     unsubscribe();
@@ -298,7 +303,7 @@ export function useOrbit() {
     const requested = agentSettings(agent);
     loading.value = true;
     error.value = '';
-    const isCurrent = () => generation === selectionGeneration && activeAgent.value?.id === agent.id
+    const isCurrent = () => generation === selectionGeneration && activeAgent.value?.id === agent.id && !removedAgents.has(agent.id)
       && activeServer.value?.id === server.id && links.get(server.id) === link;
 
     try {
@@ -306,9 +311,16 @@ export function useOrbit() {
       if (!isCurrent()) return;
       let chat = agent.chats[server.id];
       if (!chat) {
-        const remote = await link.rpc.agents.create.mutate({ ...requested, clientAgentId: agent.id }, { signal: AbortSignal.timeout(7000) });
-        chat = { conversationId: remote.conversationId, applied: signature(requested) };
-        agent.chats[server.id] = chat;
+        creatingAgents.set(agent.id, (creatingAgents.get(agent.id) ?? 0) + 1);
+        try {
+          const remote = await link.rpc.agents.create.mutate({ ...requested, clientAgentId: agent.id }, { signal: AbortSignal.timeout(7000) });
+          chat = { conversationId: remote.conversationId, applied: signature(requested) };
+          agent.chats[server.id] = chat;
+        } finally {
+          const remaining = (creatingAgents.get(agent.id) ?? 1) - 1;
+          if (remaining) creatingAgents.set(agent.id, remaining);
+          else creatingAgents.delete(agent.id);
+        }
       }
       const selection = chat;
       async function saveSettings() {
@@ -423,6 +435,31 @@ export function useOrbit() {
     }
   }
 
+  async function removeAgent(id: string) {
+    const agent = agents.value.find((item) => item.id === id);
+    if (!agent || removedAgents.has(id)) return;
+    if (creatingAgents.has(id)) throw new Error('Agent 正在创建，请稍后再删除。');
+    const targets = servers.value.flatMap((server) => {
+      const chat = agent.chats[server.id];
+      if (!chat) return [];
+      const link = links.get(server.id);
+      if (!link || computeStatus(server.id) !== 'online') throw new Error(`请先连接 Compute「${server.name}」。`);
+      if (!link.supportsRemoval) throw new Error(`请先更新 Compute「${server.name}」的 Orbit Host。`);
+      return [{ link, conversationId: chat.conversationId }];
+    });
+    removedAgents.add(id);
+    try {
+      for (const { link, conversationId } of targets) {
+        await link.rpc.agents.remove.mutate({ conversationId }, { signal: AbortSignal.timeout(7000) });
+      }
+    } catch (cause) {
+      removedAgents.delete(id);
+      throw cause;
+    }
+    catalog.agents = catalog.agents.filter((item) => item.id !== id);
+    if (catalog.selectedId === id) await select(catalog.agents[0]?.id ?? null);
+  }
+
   async function saveServer(input: ServerInput, password: string, id?: string) {
     const existing = servers.value.find((item) => item.id === id);
     const address = normalizeServerAddress(input.address);
@@ -528,7 +565,7 @@ export function useOrbit() {
 
   return {
     servers, agents, activeAgent, activeServer, agentStatus, ready, error, timeline, currentRun, loading, sending,
-    pending, workspaceRoots, passwordMinimums, computeErrors, computeStatus, saveAgent, saveServer,
+    pending, workspaceRoots, passwordMinimums, computeErrors, computeStatus, saveAgent, removeAgent, saveServer,
     authorize, importFrom, changePassword, disconnect: releaseTransport, select, send, cancel,
     sessions, activeSession, activeChatKey, historyLoading, externalRunning, watchOnly,
     switchSession, discoverSessions, addSession, loadOlder,
