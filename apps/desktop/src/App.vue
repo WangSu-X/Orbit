@@ -6,15 +6,15 @@ import {
 import { computed, nextTick, reactive, ref, watch } from 'vue';
 import { emptyAgent, emptyServer, serverAddress } from './catalog';
 import type { ServerProfile } from './catalog';
-import { messageFor, native, useOrbit } from './orbit';
+import { messageFor, useOrbit } from './orbit';
 
 const orbit = useOrbit();
 const {
-  servers, agents, activeAgent, activeServer, agentStatus, ready, status, attemptingServer, error, timeline,
-  currentRun, loading, sending, pending, workspaceRoots, tokens,
+  servers, agents, activeAgent, activeServer, agentStatus, ready, error, timeline, currentRun,
+  loading, sending, pending, workspaceRoots, computeStatus, computeErrors, passwordMinimums,
 } = orbit;
 type Page = 'chats' | 'agents' | 'compute';
-type Panel = 'agent' | 'server' | 'access';
+type Panel = 'agent' | 'server' | 'access' | 'password';
 type AccessMode = 'chat' | 'connect' | 'import';
 const pages = [
   { id: 'chats', label: '聊天', icon: MessageCircle },
@@ -42,7 +42,9 @@ const previouslyConfiguredServer = ref<string | null>(null);
 const serverBack = ref<'agent' | 'compute'>('compute');
 const accessMode = ref<AccessMode>('chat');
 const accessTarget = ref<ServerProfile>();
-const accessToken = ref('');
+const password = ref('');
+const confirmPassword = ref('');
+const minimumPasswordLength = computed(() => (accessTarget.value && passwordMinimums.get(accessTarget.value.id)) || 4);
 const sidebar = ref(false);
 const scrollArea = ref<HTMLDivElement>();
 const pinnedToBottom = ref(true);
@@ -72,15 +74,12 @@ const timeFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '
 const title = computed(() => {
   if (panel.value === 'agent') return agentId.value ? 'Agent 设置' : '新建 Agent';
   if (panel.value === 'server') return serverId.value ? '编辑 Compute' : '添加 Compute';
+  if (panel.value === 'password') return '修改服务器密码';
   return accessMode.value === 'import' ? '导入 Agent' : '连接 Compute';
 });
 
 function computeName(id: string | null) {
   return servers.value.find((item) => item.id === id)?.name ?? '';
-}
-
-function computeStatus(id: string) {
-  return attemptingServer.value === id ? status.value : 'offline';
 }
 
 function navigate(next: Page) {
@@ -134,16 +133,15 @@ function newAgent() {
 function editServer(item?: ServerProfile, back: 'agent' | 'compute' = 'compute') {
   serverId.value = item?.id;
   serverBack.value = back;
-  Object.assign(server, item ? {
-    name: item.name, host: item.host, username: item.username, sshPort: item.sshPort, hostPort: item.hostPort,
-    identityFile: item.identityFile, forwardedPort: item.forwardedPort,
-  } : emptyServer);
+  Object.assign(server, item ? { name: item.name, address: serverAddress(item) } : emptyServer);
+  password.value = '';
   openPanel('server');
 }
 
 function closeDialog() {
   if (!saving.value) {
-    accessToken.value = '';
+    password.value = '';
+    confirmPassword.value = '';
     dialog.value?.close();
   }
 }
@@ -156,34 +154,37 @@ function saveAgent() {
   } catch (cause) { dialogError.value = messageFor(cause); }
 }
 
-function saveServer() {
+async function saveServer() {
+  saving.value = true;
+  dialogError.value = '';
   try {
-    const id = orbit.saveServer({ ...server }, serverId.value);
+    const id = await orbit.saveServer({ ...server }, password.value, serverId.value);
+    password.value = '';
     if (serverBack.value === 'agent' && id !== agent.serverId) {
       agent.serverId = id;
       agent.cwd = '';
     }
     if (serverBack.value === 'agent') openPanel('agent');
-    else closeDialog();
+    else dialog.value?.close();
   } catch (cause) { dialogError.value = messageFor(cause); }
+  finally { saving.value = false; }
 }
 
 function access(item: ServerProfile, mode: AccessMode = 'chat') {
   accessTarget.value = item;
   accessMode.value = mode;
-  accessToken.value = '';
+  password.value = '';
   openPanel('access');
 }
 
 async function useCompute(item: ServerProfile, mode: 'connect' | 'import') {
-  const token = tokens.get(item.id);
-  if (!token) {
+  if (computeStatus(item.id) !== 'online') {
     access(item, mode);
     return;
   }
   try {
-    await orbit.authorize(item, token, mode === 'import');
-    if (mode === 'import') navigate('chats');
+    await orbit.importFrom(item);
+    navigate('chats');
   } catch (cause) { error.value = messageFor(cause); }
 }
 
@@ -192,7 +193,7 @@ function connectAgent() {
     editAgent(activeAgent.value?.id);
     return;
   }
-  if (tokens.has(activeServer.value.id)) void orbit.select(activeAgent.value?.id, true);
+  if (agentStatus.value === 'online') void orbit.select(activeAgent.value?.id, true);
   else access(activeServer.value);
 }
 
@@ -201,9 +202,36 @@ async function connect() {
   saving.value = true;
   dialogError.value = '';
   try {
-    await orbit.authorize(accessTarget.value, accessToken.value, accessMode.value === 'import');
-    if (accessMode.value === 'import') navigate('chats');
-    accessToken.value = '';
+    await orbit.authorize(accessTarget.value, password.value);
+    if (accessMode.value === 'import') {
+      await orbit.importFrom(accessTarget.value);
+      navigate('chats');
+    }
+    password.value = '';
+    dialog.value?.close();
+  } catch (cause) { dialogError.value = messageFor(cause); }
+  finally { saving.value = false; }
+}
+
+function editPassword(server: ServerProfile) {
+  accessTarget.value = server;
+  password.value = '';
+  confirmPassword.value = '';
+  openPanel('password');
+}
+
+async function changePassword() {
+  if (!accessTarget.value) return;
+  if (password.value !== confirmPassword.value) {
+    dialogError.value = '两次输入的新密码不一致。';
+    return;
+  }
+  saving.value = true;
+  dialogError.value = '';
+  try {
+    await orbit.changePassword(accessTarget.value, password.value);
+    password.value = '';
+    confirmPassword.value = '';
     dialog.value?.close();
   } catch (cause) { dialogError.value = messageFor(cause); }
   finally { saving.value = false; }
@@ -421,7 +449,7 @@ function select(id: string) {
           <div v-if="!servers.length" class="management-empty">
             <span class="directory-icon compute-icon"><Monitor :size="27" :stroke-width="1.65" /></span>
             <h2>还没有 Compute</h2>
-            <p>添加已运行 Orbit Host 的机器，供 Agent 通过 SSH 使用。</p>
+            <p>使用地址和密码连接已运行 Orbit Host 的机器。</p>
           </div>
           <ul v-else class="directory-list" aria-label="全部 Compute">
             <li v-for="item in servers" :key="item.id" class="directory-card">
@@ -429,7 +457,7 @@ function select(id: string) {
                 <span class="directory-icon compute-icon"><Monitor :size="23" :stroke-width="1.7" /></span>
                 <div class="directory-identity">
                   <h2 :title="item.name">{{ item.name }}</h2>
-                  <span class="directory-meta endpoint" :title="serverAddress(item, native)">{{ serverAddress(item, native) }}</span>
+                  <span class="directory-meta endpoint" :title="serverAddress(item)">{{ serverAddress(item) }}</span>
                 </div>
                 <button type="button" class="icon-button" :aria-label="'编辑 ' + item.name" title="编辑 Compute" @click="editServer(item)"><Settings2 :size="17" /></button>
               </div>
@@ -439,9 +467,11 @@ function select(id: string) {
                 }[computeStatus(item.id)] }}</span>
                 <span class="directory-meta">{{ agents.filter((agent) => agent.serverId === item.id).length }} 个 Agent</span>
               </div>
+              <p v-if="computeErrors.has(item.id)" class="form-error" role="status">{{ computeErrors.get(item.id) }}</p>
               <div class="directory-card-foot compute-actions">
-                <button v-if="computeStatus(item.id) !== 'offline'" type="button" class="secondary compact" @click="orbit.disconnect">断开</button>
+                <button v-if="computeStatus(item.id) !== 'offline'" type="button" class="secondary compact" @click="orbit.disconnect(item.id)">断开</button>
                 <button v-else type="button" class="secondary compact" :aria-label="'连接 ' + item.name" @click="useCompute(item, 'connect')">连接</button>
+                <button type="button" class="secondary compact" :aria-label="'修改 ' + item.name + ' 的密码'" :disabled="computeStatus(item.id) !== 'online'" @click="editPassword(item)">修改密码</button>
                 <button type="button" class="secondary compact" :aria-label="'从 ' + item.name + ' 导入 Agent'" :disabled="computeStatus(item.id) === 'connecting'" @click="useCompute(item, 'import')"><Download :size="15" />导入 Agent</button>
               </div>
             </li>
@@ -484,30 +514,32 @@ function select(id: string) {
       </form>
 
       <form v-else-if="panel === 'server'" class="form" @submit.prevent="saveServer">
-        <label>Compute 名称<input v-model="server.name" data-initial-focus placeholder="例如 开发服务器" maxlength="80" /></label>
-        <template v-if="native">
-          <div class="two-fields">
-            <label>SSH 主机<input v-model="server.host" placeholder="192.168.1.10" required spellcheck="false" /></label>
-            <label>SSH 用户名<input v-model="server.username" placeholder="ubuntu" required spellcheck="false" /></label>
-          </div>
-          <div class="two-fields">
-            <label>SSH 端口<input v-model.number="server.sshPort" type="number" required min="1" max="65535" /></label>
-            <label>Orbit Host 端口<input v-model.number="server.hostPort" type="number" required min="1" max="65535" /></label>
-          </div>
-          <label>SSH 密钥路径 <small>可选</small><input v-model="server.identityFile" placeholder="使用 OpenSSH 默认密钥或 ssh-agent" spellcheck="false" /></label>
-        </template>
-        <label v-else>本地 SSH 转发端口<input v-model.number="server.forwardedPort" type="number" required min="1" max="65535" /></label>
+        <label>服务器地址<input v-model="server.address" data-initial-focus placeholder="127.0.0.1:8787" required spellcheck="false" maxlength="2048" /></label>
+        <label v-if="!serverId">服务器密码<input v-model="password" type="password" autocomplete="current-password" required minlength="4" maxlength="256" /></label>
+        <label>Compute 名称 <small>可选</small><input v-model="server.name" placeholder="例如 开发服务器" maxlength="80" /></label>
         <p v-if="dialogError" class="form-error" role="alert">{{ dialogError }}</p>
         <div class="dialog-actions">
-          <button v-if="serverBack === 'agent'" type="button" class="secondary" @click="openPanel('agent')"><ChevronLeft :size="16" />返回</button>
-          <button v-else type="button" class="secondary" @click="closeDialog">取消</button>
-          <button class="primary" type="submit">保存 Compute<ChevronRight :size="17" /></button>
+          <button v-if="serverBack === 'agent'" type="button" class="secondary" :disabled="saving" @click="openPanel('agent')"><ChevronLeft :size="16" />返回</button>
+          <button v-else type="button" class="secondary" :disabled="saving" @click="closeDialog">取消</button>
+          <button class="primary" type="submit" :disabled="saving">{{ saving ? '正在连接…' : serverId ? '保存 Compute' : '连接' }}<ChevronRight :size="17" /></button>
+        </div>
+      </form>
+
+      <form v-else-if="panel === 'password'" class="form" @submit.prevent="changePassword">
+        <p v-if="accessTarget" class="form-hint"><strong>{{ accessTarget.name }}</strong> · {{ serverAddress(accessTarget) }}</p>
+        <label>新密码<input v-model="password" data-initial-focus type="password" autocomplete="new-password" required :minlength="minimumPasswordLength" maxlength="256" /></label>
+        <label>确认新密码<input v-model="confirmPassword" type="password" autocomplete="new-password" required :minlength="minimumPasswordLength" maxlength="256" /></label>
+        <p class="form-hint">其他客户端需要使用新密码重新连接。</p>
+        <p v-if="dialogError" class="form-error" role="alert">{{ dialogError }}</p>
+        <div class="dialog-actions">
+          <button type="button" class="secondary" :disabled="saving" @click="closeDialog">取消</button>
+          <button class="primary" type="submit" :disabled="saving">{{ saving ? '正在修改…' : '修改密码' }}</button>
         </div>
       </form>
 
       <form v-else class="form" @submit.prevent="connect">
-        <p v-if="accessTarget" class="form-hint"><strong>{{ accessTarget.name }}</strong> · {{ serverAddress(accessTarget, native) }}</p>
-        <label>Host 访问令牌<input v-model="accessToken" data-initial-focus type="password" autocomplete="off" required minlength="32" /></label>
+        <p v-if="accessTarget" class="form-hint"><strong>{{ accessTarget.name }}</strong> · {{ serverAddress(accessTarget) }}</p>
+        <label>服务器密码<input v-model="password" data-initial-focus type="password" autocomplete="current-password" required minlength="4" maxlength="256" /></label>
         <p v-if="dialogError" class="form-error" role="alert">{{ dialogError }}</p>
         <div class="dialog-actions">
           <button type="button" class="secondary" :disabled="saving" @click="closeDialog">取消</button>

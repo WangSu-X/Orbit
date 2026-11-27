@@ -1,11 +1,11 @@
 # Orbit
 
-Orbit 是一个通过 SSH 与远端 Agent 聊天的桌面客户端。先创建 Agent，它会立即出现在私聊列表。为 Agent 选择服务器、Harness 后端与工作目录后，就能发消息、查看执行进度或停止回合。Orbit Host 负责远端执行和保存历史。客户端关掉以后，Host 仍能继续执行。
+Orbit 是一个通过网络与远端 Agent 聊天的桌面客户端。先创建 Agent，它会立即出现在私聊列表。为 Agent 选择服务器、Harness 后端与工作目录后，就能发消息、查看执行进度或停止回合。Orbit Host 负责远端执行和保存历史。客户端关掉以后，Host 仍能继续执行。
 
 ```text
-Vue 3 桌面界面 → 本地 OpenSSH 转发 → 远端 Orbit Host（tRPC WebSocket）
-                                      ├─ SQLite WAL
-                                      └─ Codex App Server（stdio）
+Vue 3 桌面界面 ── tRPC WebSocket ── Orbit Host
+                                          ├─ SQLite WAL
+                                          └─ 常驻 Codex App Server（stdio）
 ```
 
 ## 启动远端 Host
@@ -21,9 +21,26 @@ export ORBIT_CODEX=/absolute/path/to/codex
 pnpm host
 ```
 
-Host 默认只监听 `127.0.0.1:8787`，首次启动生成 `~/.orbit/token`。在目标机上读取这个文件，将令牌填入客户端。可以用 `ORBIT_DATA_DIR` 更换 SQLite 和令牌所在目录，用 `ORBIT_PORT` 更换端口。数据目录应由运行用户独占，放在本地磁盘上。
+Host 默认监听 `127.0.0.1:8787`，本机初始密码为 `1234`。首次启动可以用 `ORBIT_PASSWORD` 指定初始密码。后续修改保存在 SQLite 中，重启时会继续使用保存的密码。可用 `ORBIT_DATA_DIR` 更换数据目录，用 `ORBIT_PORT` 更换端口。数据目录应由运行用户独占，放在本地磁盘上。
 
-首次从终端启动方便查看日志。长期使用时，将同一命令交给目标机的进程管理器，并以已登录 Codex 的普通用户运行。Host 与客户端的 SSH 隧道是独立进程。
+首次从终端启动方便查看日志。长期使用时，将同一命令交给目标机的进程管理器，并以已登录 Codex 的普通用户运行。
+
+Host 在收到第一条消息时启动 Codex App Server。多个私聊共享这个进程，各自使用独立的 Codex 线程。Host 会直接复用已加载的线程，Codex 或 Host 重启后再按需恢复。
+
+### 让其他机器直连
+
+将 `ORBIT_BIND_ADDRESS` 设为服务网卡的地址，或设为 `0.0.0.0` 监听所有 IPv4 网卡，同时通过 `ORBIT_TLS_CERT` 和 `ORBIT_TLS_KEY` 指定客户端信任的证书和私钥。远端直连需要至少 12 个字符的密码。新 Host 在首次启动时通过 `ORBIT_PASSWORD` 设置初始密码。已有本地 Host 可先在 Compute 卡片中改密，再切换到远端监听。
+
+```sh
+export ORBIT_BIND_ADDRESS=0.0.0.0
+export ORBIT_TLS_CERT=/absolute/path/to/fullchain.pem
+export ORBIT_TLS_KEY=/absolute/path/to/privkey.pem
+read -rs ORBIT_PASSWORD
+export ORBIT_PASSWORD
+pnpm host
+```
+
+客户端可填写 `compute.example.com:8787` 或完整的 `wss://compute.example.com:8787`。桌面客户端和本机默认 Vite 页面可直接发起连接。单独部署的浏览器前端需要在 Host 的 `ORBIT_CLIENT_ORIGINS` 中加入页面 origin，多个 origin 用逗号分隔。
 
 ### Ubuntu 18.04 目标机
 
@@ -59,16 +76,16 @@ docker run --rm --pull=never --network host \
   '
 ```
 
-Host 令牌在 `$DEPLOY/data/token`。`workspace` 里的文件由 Agent 操作。容器中的工作路径与宿主机保持一致，Codex 通过本机私有 Unix socket 接收请求，并继续使用宿主机的登录。若桥接进程被强制终止，重新启动前删除该部署目录内残留的 `codex.sock`。
+使用本机初始密码连接容器内的 Host。远端直连时，将上面的绑定地址、证书和密码设置传入容器。`workspace` 里的文件由 Agent 操作。容器中的工作路径与宿主机保持一致，Codex 通过本机私有 Unix socket 接收请求，并继续使用宿主机的登录。若桥接进程被强制终止，重新启动前删除该部署目录内残留的 `codex.sock`。
 
 ## 连接桌面客户端
 
-1. 打开左侧「Agents」并点「新建 Agent」。填写名称和角色说明，选择 Compute 与 Harness 后端。当前可运行 Codex CLI。Compute 也可以稍后在「Agent 设置」里选择。
-2. 在「Compute」里填入机器的 SSH 地址、用户名、SSH 端口和 Orbit Host 端口。Host 端口默认为 `8787`。本机用 OpenSSH 密钥或 `ssh-agent` 登录，首次连接先核对主机指纹并写入系统 `known_hosts`。
-3. 创建后到「聊天」打开对应的私聊，点「连接 Agent」并输入 Host 令牌。在「高级设置」里可选择工作目录和执行权限。默认使用 Compute 的工作根目录，权限为只读。
-4. 在私聊发送消息。短暂断线后客户端会续接事件。重开后 Agent 和服务器配置仍会显示，输入令牌即可加载远端历史。切换服务器时会打开该服务器上的私聊，切回即可继续原会话。
+1. 打开「Compute」，点「添加 Compute」，输入服务器地址和密码。可以连接多台 Compute，每张卡片显示各自的连接状态。
+2. 在「Agents」里新建 Agent，选择一台 Compute。可在「高级设置」中选择工作目录和执行权限。默认使用 Compute 的工作根目录，权限为只读。
+3. 在私聊发送消息。短暂断线后客户端会续接事件。重开客户端后要再次输入密码。连接已有 Host 时，选择「导入 Agent」可继续已有的聊天。
+4. 连接后，可以在对应 Compute 卡片上点「修改密码」。当前客户端用新密码重连，其他客户端需重新输入。
 
-升级旧版本时，已保存的 SSH 地址会出现在左侧「Compute」。选择对应机器的「导入 Agent」，输入令牌即可打开旧 Agent 和聊天记录。Agent 的配置保存在客户端，消息和 Codex 会话保存在各自的 Host。
+升级旧版本时，客户端继续使用原有的 Compute 和 Agent 记录。旧桌面端的 SSH 主机名和 Host 端口会转换成直接连接地址。升级并启用远端监听后，即可用服务器密码连接这些 Host。
 
 桌面应用依赖 Node.js 24 LTS、pnpm 11、Rust 和当前系统的 Tauri 构建环境。macOS 开发和打包命令：
 
@@ -88,11 +105,4 @@ pnpm test
 pnpm build
 ```
 
-Host 回归测试通过模拟的 Codex stdio 验证令牌、工作目录约束、发送去重、事件补发、Host 重启和会话恢复。需要在浏览器调试 Vue 时，可以运行 `pnpm --filter @orbit/desktop dev`，并在终端单独建立转发：
-
-```sh
-ssh -NT -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=yes \
-  -L 127.0.0.1:18787:127.0.0.1:8787 -p 22 orbit@compute.example.com
-```
-
-在 Vite 页面输入本地转发端口 `18787` 和 Host 令牌。发布的桌面应用自行管理 SSH 隧道。
+Host 回归测试覆盖密码校验、改密后旧连接失效、状态持久化、并发会话和 Codex 恢复。需要在浏览器调试 Vue 时，运行 `pnpm --filter @orbit/desktop dev`，在 Vite 页面添加 `127.0.0.1:8787` 并输入 Host 密码。

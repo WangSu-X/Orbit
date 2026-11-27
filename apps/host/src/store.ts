@@ -3,6 +3,12 @@ import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import type { Agent, EventData, Message, Run, RunState, Timeline, TimelineEvent, Tool } from './protocol.js';
 
+export interface PasswordRecord {
+  salt: string;
+  digest: string;
+  length: number;
+}
+
 export class OrbitStore {
   readonly changes = new EventEmitter();
   private readonly db: Database.Database;
@@ -19,6 +25,9 @@ export class OrbitStore {
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('foreign_keys = ON');
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS host_password (
+        id INTEGER PRIMARY KEY CHECK (id = 1), salt TEXT NOT NULL, digest TEXT NOT NULL, length INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS agents (
         id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL UNIQUE, name TEXT NOT NULL, cwd TEXT NOT NULL,
         instructions TEXT NOT NULL, mode TEXT NOT NULL, created_at TEXT NOT NULL, thread_id TEXT
@@ -45,6 +54,14 @@ export class OrbitStore {
     for (const run of this.db.prepare("SELECT id, conversation_id AS conversationId FROM runs WHERE state = 'running'").all() as { id: string; conversationId: string }[]) {
       this.finish(run.conversationId, run.id, 'interrupted', 'Host 重启时此回合仍在执行。');
     }
+  }
+
+  password(): PasswordRecord | undefined {
+    return this.db.prepare('SELECT salt, digest, length FROM host_password WHERE id = 1').get() as PasswordRecord | undefined;
+  }
+
+  savePassword({ salt, digest, length }: PasswordRecord) {
+    this.db.prepare('INSERT OR REPLACE INTO host_password VALUES (1, ?, ?, ?)').run(salt, digest, length);
   }
 
   listAgents(): Agent[] {

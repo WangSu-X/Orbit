@@ -1,22 +1,21 @@
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { passwordChangedCloseCode } from '@orbit/host/protocol';
 import type { Agent, Timeline, TimelineEvent } from '@orbit/host/protocol';
 import type { AppRouter } from '@orbit/host/router';
 import { createTRPCClient, createWSClient, wsLink } from '@trpc/client';
 import superjson from 'superjson';
 import { computed, onUnmounted, reactive, ref, shallowReactive, watch } from 'vue';
-import { agentSettings, loadCatalog, sameEndpoint, saveCatalog, signature } from './catalog';
+import { agentSettings, loadCatalog, normalizeServerAddress, saveCatalog, signature } from './catalog';
 import type { AgentInput, LocalAgent, ServerInput, ServerProfile } from './catalog';
 
-export const native = isTauri();
 const blankTimeline = (): Timeline => ({ messages: [], runs: [], tools: [], lastSeq: 0 });
 
-function rpcLink(port: number, token: string, callback: { open: () => void; close: () => void }) {
+function rpcLink(address: string, password: string, callback: { open: () => void; close: (cause?: { code?: number }) => void }) {
   const ws = createWSClient({
-    url: `ws://127.0.0.1:${port}/orbit`,
-    connectionParams: { token },
+    url: address,
+    connectionParams: { password },
     onOpen: callback.open,
     onClose: callback.close,
-    onError: callback.close,
+    onError: () => callback.close(),
     retryDelayMs: (count) => Math.min(500 * 2 ** count, 4500),
   });
   const rpc = createTRPCClient<AppRouter>({ links: [wsLink({ client: ws, transformer: superjson })] });
@@ -28,9 +27,10 @@ export function messageFor(error: unknown) {
 }
 
 type Link = ReturnType<typeof rpcLink> & {
-  serverId: string;
-  workspaceRoot: string;
+  password: string;
   supportsSettings: boolean;
+  verified: boolean;
+  opening?: Promise<Link>;
 };
 type Status = 'offline' | 'connecting' | 'online' | 'reconnecting';
 
@@ -42,33 +42,29 @@ export function useOrbit() {
   const activeAgent = computed(() => agents.value.find(({ id }) => id === catalog.selectedId));
   const activeServer = computed(() => servers.value.find(({ id }) => id === activeAgent.value?.serverId));
   const timeline = ref<Timeline>(blankTimeline());
-  const status = ref<Status>('offline');
-  const attemptingServer = ref<string | null>(null);
+  const statuses = shallowReactive(new Map<string, Status>());
+  const passwordMinimums = shallowReactive(new Map<string, number>());
+  const computeErrors = shallowReactive(new Map<string, string>());
   const loading = ref(false);
-  const sending = ref(false);
   const error = ref('');
   const conversationId = ref<string>();
   const currentRun = computed(() => timeline.value.runs.find(({ state }) => state === 'running'));
-  const tokens = shallowReactive(new Map<string, string>());
+  const activeChatKey = computed(() => activeServer.value && conversationId.value
+    ? `${activeServer.value.id}:${conversationId.value}` : '');
   const unacknowledged = shallowReactive(new Map<string, { conversationId: string; clientMessageId: string; text: string }>());
-  const pending = computed(() => unacknowledged.get(conversationId.value ?? ''));
-  const ready = computed(() => Boolean(conversationId.value && activeServer.value?.id === attemptingServer.value && status.value === 'online' && !loading.value));
-  const agentStatus = computed(() => activeServer.value?.id === attemptingServer.value ? status.value : 'offline');
+  const requestsInFlight = shallowReactive(new Set<string>());
+  const sending = computed(() => requestsInFlight.has(activeChatKey.value));
+  const pending = computed(() => unacknowledged.get(activeChatKey.value));
+  const agentStatus = computed(() => activeServer.value ? computeStatus(activeServer.value.id) : 'offline');
+  const ready = computed(() => Boolean(conversationId.value && agentStatus.value === 'online' && !loading.value));
   const workspaceRoots = shallowReactive(new Map<string, string>());
 
-  let transport: Link | undefined;
-  let target: string | undefined;
-  let connectionGeneration = 0;
+  const links = new Map<string, Link>();
   let selectionGeneration = 0;
   let subscription: { unsubscribe: () => void } | undefined;
-  let opening: { serverId: string; promise: Promise<Link | undefined> } | undefined;
-  let nativePort: number | undefined;
-  let tunnelQueue = Promise.resolve();
 
-  function queueTunnel<T>(action: () => Promise<T>) {
-    const result = tunnelQueue.then(action);
-    tunnelQueue = result.then(() => {}, () => {});
-    return result;
+  function computeStatus(id: string): Status {
+    return statuses.get(id) ?? 'offline';
   }
 
   function apply({ seq, data }: TimelineEvent) {
@@ -110,91 +106,79 @@ export function useOrbit() {
     subscription = undefined;
   }
 
-  function releaseTransport() {
-    const last = transport;
-    transport = undefined;
-    unsubscribe();
-    if (last) void last.ws.close().catch(() => {});
+  function releaseTransport(id: string, message?: string) {
+    const link = links.get(id);
+    links.delete(id);
+    statuses.delete(id);
+    if (message) computeErrors.set(id, message);
+    else computeErrors.delete(id);
+    if (activeServer.value?.id === id) {
+      ++selectionGeneration;
+      unsubscribe();
+      loading.value = false;
+      error.value = message ?? '';
+    }
+    if (link) void link.ws.close().catch(() => {});
   }
 
-  function openServer(server: ServerProfile, reconnect = false): Promise<Link | undefined> {
-    if (opening?.serverId === server.id) return opening.promise;
-    if (transport?.serverId === server.id && status.value === 'online') return Promise.resolve(transport);
-    const token = tokens.get(server.id);
-    if (!token) return Promise.resolve(undefined);
-    const generation = ++connectionGeneration;
-    target = server.id;
-    attemptingServer.value = server.id;
-    status.value = reconnect ? 'reconnecting' : 'connecting';
-    releaseTransport();
-
-    const promise = (async () => {
-      let verified = false;
-      let deadline: AbortSignal | undefined;
+  function verifyServer(server: ServerProfile, link: Link, loadAgents: boolean) {
+    const deadline = AbortSignal.timeout(6500);
+    const operation = (async () => {
       try {
-        const port = await queueTunnel(async () => {
-          if (generation !== connectionGeneration) return;
-          if (native) {
-            const localPort = await invoke<number>('connect_ssh', { options: {
-              host: server.host, username: server.username, sshPort: server.sshPort,
-              hostPort: server.hostPort, identityFile: server.identityFile || null,
-            } });
-            if (generation === connectionGeneration) nativePort = localPort;
-            return localPort;
-          }
-          return server.forwardedPort;
-        });
-        if (generation !== connectionGeneration || !port) return;
-        const client = rpcLink(port, token, {
-          open() {
-            if (!verified || generation !== connectionGeneration) return;
-            status.value = 'online';
-            error.value = '';
-            if (!subscription && activeServer.value?.id === server.id) void select(activeAgent.value?.id, true);
-          },
-          close() {
-            if (verified && generation === connectionGeneration) status.value = 'reconnecting';
-          },
-        });
-        const link: Link = { ...client, serverId: server.id, workspaceRoot: '', supportsSettings: false };
-        transport = link;
-        deadline = AbortSignal.timeout(6500);
         const [health, items] = await Promise.all([
           link.rpc.health.query(undefined, { signal: deadline }),
-          link.rpc.agents.list.query(undefined, { signal: deadline }),
+          loadAgents ? link.rpc.agents.list.query(undefined, { signal: deadline }) : undefined,
         ]);
-        if (generation !== connectionGeneration) return;
-        link.workspaceRoot = health.workspaceRoot;
+        if (links.get(server.id) !== link) throw new Error('连接已取消。');
+        link.verified = true;
         link.supportsSettings = Boolean(health.agentSettings);
         workspaceRoots.set(server.id, health.workspaceRoot);
-        importAgents(server.id, items);
-        verified = true;
-        status.value = 'online';
-        error.value = '';
+        passwordMinimums.set(server.id, health.passwordMinLength);
+        if (items) importAgents(server.id, items);
+        statuses.set(server.id, 'online');
+        computeErrors.delete(server.id);
         return link;
       } catch (cause) {
-        if (generation !== connectionGeneration) return;
-        releaseTransport();
-        nativePort = undefined;
-        status.value = reconnect ? 'reconnecting' : 'offline';
-        if (!reconnect) target = undefined;
-        error.value = deadline?.aborted
-          ? '等待 Orbit Host 响应超时。请确认远端服务已启动且 Host 端口正确。'
-          : messageFor(cause);
-        if ((cause as { data?: { code?: string } })?.data?.code === 'UNAUTHORIZED') {
-          tokens.delete(server.id);
-          target = undefined;
-          status.value = 'offline';
-        }
-        if (native) void queueTunnel(async () => {
-          if (generation === connectionGeneration) await invoke('disconnect_ssh').catch(() => {});
-        });
+        const message = deadline.aborted ? '连接超时。请确认服务器地址、服务状态和证书。' : messageFor(cause);
+        if (links.get(server.id) === link) releaseTransport(server.id, message);
+        throw new Error(message);
       } finally {
-        if (generation === connectionGeneration) opening = undefined;
+        link.opening = undefined;
       }
     })();
-    opening = { serverId: server.id, promise };
-    return promise;
+    link.opening = operation;
+    return operation;
+  }
+
+  function openServer(server: ServerProfile, password: string) {
+    const existing = links.get(server.id);
+    if (existing?.password === password) return existing.opening ?? Promise.resolve(existing);
+    if (existing) releaseTransport(server.id);
+    computeErrors.delete(server.id);
+    statuses.set(server.id, 'connecting');
+    const link: Link = {
+      ...rpcLink(server.address, password, {
+        open() {
+          if (links.get(server.id) !== link || !link.verified || link.opening) return;
+          void verifyServer(server, link, false).then(() => {
+            if (!subscription && !loading.value && activeServer.value?.id === server.id) {
+              void select(activeAgent.value?.id, true);
+            }
+          }).catch(() => {});
+        },
+        close(cause) {
+          if (links.get(server.id) !== link) return;
+          if (cause?.code === passwordChangedCloseCode) {
+            releaseTransport(server.id, '密码已修改，请重新连接。');
+          } else if (link.verified) {
+            statuses.set(server.id, 'reconnecting');
+          }
+        },
+      }),
+      password, verified: false, supportsSettings: false,
+    };
+    links.set(server.id, link);
+    return verifyServer(server, link, true);
   }
 
   async function select(id = catalog.selectedId ?? undefined, retain = false) {
@@ -208,15 +192,17 @@ export function useOrbit() {
     loading.value = false;
     const agent = activeAgent.value;
     const server = activeServer.value;
-    if (!agent || !server || !tokens.has(server.id)) return;
+    if (!agent || !server) return;
+    const link = links.get(server.id);
+    if (!link) return;
     const requested = agentSettings(agent);
     loading.value = true;
     error.value = '';
     const isCurrent = () => generation === selectionGeneration && activeAgent.value?.id === agent.id && activeServer.value?.id === server.id;
 
     try {
-      const link = await openServer(server);
-      if (!link || !isCurrent() || link !== transport) return;
+      await link.opening;
+      if (!isCurrent() || links.get(server.id) !== link) return;
       let chat = agent.chats[server.id];
       if (!chat) {
         const remote = await link.rpc.agents.create.mutate({ ...requested, clientAgentId: agent.id }, { signal: AbortSignal.timeout(7000) });
@@ -234,10 +220,10 @@ export function useOrbit() {
           deferred = true;
         }
       }
-      if (!isCurrent() || link !== transport) return;
+      if (!isCurrent() || links.get(server.id) !== link) return;
       const id = chat.conversationId;
       const snapshot = await link.rpc.chat.snapshot.query({ conversationId: id }, { signal: AbortSignal.timeout(10_000) });
-      if (!isCurrent() || link !== transport) return;
+      if (!isCurrent() || links.get(server.id) !== link) return;
       if (deferred && !snapshot.runs.some(({ state }) => state === 'running')) {
         void select(agent.id, true);
         return;
@@ -247,11 +233,11 @@ export function useOrbit() {
       timeline.value = snapshot;
       subscription = link.rpc.chat.events.subscribe({ conversationId: id, lastEventId: String(snapshot.lastSeq) }, {
         onData(event) {
-          if (!isCurrent() || transport !== link) return;
+          if (!isCurrent() || links.get(server.id) !== link) return;
           apply(event.data);
           if (deferred && !currentRun.value) void select(agent.id, true);
         },
-        onError(cause) { if (isCurrent() && transport === link) error.value = messageFor(cause); },
+        onError(cause) { if (isCurrent() && links.get(server.id) === link) error.value = messageFor(cause); },
       });
     } catch (cause) {
       if (isCurrent()) {
@@ -278,124 +264,105 @@ export function useOrbit() {
     }
   }
 
-  function saveServer(input: ServerInput, id?: string) {
+  async function saveServer(input: ServerInput, password: string, id?: string) {
     const existing = servers.value.find((item) => item.id === id);
-    const profile = { ...input, name: input.name.trim(), host: input.host.trim(), username: input.username.trim(), identityFile: input.identityFile.trim() };
-    profile.name ||= profile.host || 'SSH 转发';
-    if (native && (!profile.host || !profile.username)) throw new Error('请输入 SSH 主机和用户名。');
-    if ([profile.sshPort, profile.hostPort, profile.forwardedPort].some((port) => !Number.isInteger(port) || port < 1 || port > 65535)) {
-      throw new Error('端口必须介于 1 和 65535。');
-    }
-    if (servers.value.some((other) => other.id !== id && sameEndpoint(other, profile, native))) throw new Error('该服务器已添加。');
+    const address = normalizeServerAddress(input.address);
+    const profile = { name: input.name.trim() || new URL(address).host, address };
+    if (servers.value.some((other) => other.id !== id && other.address === address)) throw new Error('该服务器已添加。');
     if (existing) {
-      if (!sameEndpoint(existing, profile, native) && agents.value.some((agent) => agent.chats[existing.id])) {
-        throw new Error('这个地址已有私聊记录。请新增服务器，再在 Agent 设置里切换。');
-      }
-      if (!sameEndpoint(existing, profile, native)) {
-        tokens.delete(existing.id);
+      if (existing.address !== address) {
+        if (agents.value.some((agent) => agent.chats[existing.id])) {
+          throw new Error('这个地址已有私聊记录。请新增 Compute，再在 Agent 设置里切换。');
+        }
+        releaseTransport(existing.id);
         workspaceRoots.delete(existing.id);
-        if (attemptingServer.value === existing.id) void disconnect();
+        passwordMinimums.delete(existing.id);
       }
       Object.assign(existing, profile);
       return existing.id;
     }
+
     const server = { ...profile, id: crypto.randomUUID() };
+    try {
+      await authorize(server, password);
+    } catch (cause) {
+      computeErrors.delete(server.id);
+      throw cause;
+    }
     catalog.servers.push(server);
     return server.id;
   }
 
-  async function authorize(server: ServerProfile, value: string, importing = false) {
-    const token = value.trim();
-    if (token.length < 32) throw new Error('请输入远端 Orbit Host 的访问令牌。');
-    if (!native && !import.meta.env.DEV) throw new Error('请在 Orbit 桌面应用中连接 SSH。');
-    const reuse = transport?.serverId === server.id && status.value === 'online' && token === tokens.get(server.id);
-    tokens.set(server.id, token);
-    error.value = '';
-    if (transport?.serverId === server.id && !reuse) {
-      releaseTransport();
-      status.value = 'offline';
-    }
-    const link = await openServer(server);
-    if (!link) throw new Error(error.value || '未能连接服务器。');
-    if (importing) {
-      if (reuse) importAgents(server.id, await link.rpc.agents.list.query(undefined, { signal: AbortSignal.timeout(6500) }));
-      let previous: string | null = null;
-      try { previous = localStorage.getItem('orbit.active-conversation'); }
-      catch { /* A previous selection is optional. */ }
-      const available = agents.value.filter((item) => item.serverId === server.id && item.chats[server.id]);
-      const first = available.find((item) => item.id === activeAgent.value?.id)
-        ?? available.find((item) => item.chats[server.id].conversationId === previous) ?? available[0];
-      if (!first) throw new Error('这台服务器没有可以导入的 Agent。');
-      await select(first.id, first.id === activeAgent.value?.id);
-    } else if (activeServer.value?.id === server.id) {
-      await select(activeAgent.value?.id, true);
-    }
+  async function authorize(server: ServerProfile, password: string) {
+    if (password.length < 4 || password.length > 256) throw new Error('请输入服务器密码。');
+    await openServer(server, password);
+    if (activeServer.value?.id === server.id) await select(activeAgent.value?.id, true);
   }
 
-  async function disconnect() {
-    target = undefined;
-    ++connectionGeneration;
-    ++selectionGeneration;
-    opening = undefined;
-    releaseTransport();
-    if (attemptingServer.value) tokens.delete(attemptingServer.value);
-    attemptingServer.value = null;
-    nativePort = undefined;
-    status.value = 'offline';
-    loading.value = false;
-    error.value = '';
-    if (native) await queueTunnel(() => invoke('disconnect_ssh')).catch(() => {});
+  async function importFrom(server: ServerProfile) {
+    const link = links.get(server.id);
+    if (!link) throw new Error('请先连接 Compute。');
+    const items = await link.rpc.agents.list.query(undefined, { signal: AbortSignal.timeout(6500) });
+    if (links.get(server.id) !== link) return;
+    importAgents(server.id, items);
+    let previous: string | null = null;
+    try { previous = localStorage.getItem('orbit.active-conversation'); }
+    catch { /* A previous selection is optional. */ }
+    const available = agents.value.filter((item) => item.serverId === server.id && item.chats[server.id]);
+    const first = available.find((item) => item.id === activeAgent.value?.id)
+      ?? available.find((item) => item.chats[server.id].conversationId === previous) ?? available[0];
+    if (!first) throw new Error('这台服务器没有可以导入的 Agent。');
+    await select(first.id, first.id === activeAgent.value?.id);
   }
 
-  const watchdog = window.setInterval(async () => {
-    const onTarget = target;
-    const server = servers.value.find(({ id }) => id === onTarget);
-    if (!native || !server || opening || !tokens.has(server.id)) return;
-    try {
-      const health = await invoke<{ localPort: number | null; error: string | null }>('ssh_status');
-      if (target !== onTarget || opening) return;
-      if (!transport || health.localPort !== nativePort) {
-        const link = await openServer(server, true);
-        if (link && activeServer.value?.id === server.id) await select(activeAgent.value?.id, true);
-      }
-    } catch (cause) {
-      error.value = messageFor(cause);
-    }
-  }, 2750);
+  async function changePassword(server: ServerProfile, password: string) {
+    const link = links.get(server.id);
+    if (!link || computeStatus(server.id) !== 'online') throw new Error('请先连接 Compute。');
+    await link.rpc.changePassword.mutate({ password }, { signal: AbortSignal.timeout(6500) });
+    if (links.get(server.id) !== link) return;
+    releaseTransport(server.id);
+    try { await authorize(server, password); }
+    catch (cause) { throw new Error(`密码已修改，重新连接失败。${messageFor(cause)}`); }
+  }
+
   onUnmounted(() => {
-    window.clearInterval(watchdog);
-    void disconnect();
+    for (const id of links.keys()) releaseTransport(id);
   });
 
   async function send(text: string) {
     const id = conversationId.value;
-    const link = transport;
+    const server = activeServer.value;
+    const link = server && links.get(server.id);
+    const key = activeChatKey.value;
     if (!id || !ready.value || !link || sending.value) return false;
     const request = pending.value ?? { conversationId: id, clientMessageId: crypto.randomUUID(), text };
     if (!request.text.trim()) return false;
-    unacknowledged.set(id, request);
-    sending.value = true;
+    unacknowledged.set(key, request);
+    requestsInFlight.add(key);
     error.value = '';
     try {
       await link.rpc.chat.send.mutate(request, { signal: AbortSignal.timeout(10_000) });
-      unacknowledged.delete(id);
+      unacknowledged.delete(key);
       return true;
     } catch (cause) {
-      if ((cause as { data?: { code?: string } })?.data?.code) unacknowledged.delete(id);
+      if ((cause as { data?: { code?: string } })?.data?.code) unacknowledged.delete(key);
       throw cause;
     } finally {
-      sending.value = false;
+      requestsInFlight.delete(key);
     }
   }
 
   async function cancel() {
-    if (ready.value && transport && conversationId.value && currentRun.value) {
-      await transport.rpc.chat.cancel.mutate({ conversationId: conversationId.value, runId: currentRun.value.id }, { signal: AbortSignal.timeout(10_000) });
+    const server = activeServer.value;
+    const link = server && links.get(server.id);
+    if (ready.value && link && conversationId.value && currentRun.value) {
+      await link.rpc.chat.cancel.mutate({ conversationId: conversationId.value, runId: currentRun.value.id }, { signal: AbortSignal.timeout(10_000) });
     }
   }
 
   return {
     servers, agents, activeAgent, activeServer, agentStatus, ready, error, timeline, currentRun, loading, sending,
-    attemptingServer, status, pending, workspaceRoots, tokens, saveAgent, saveServer, authorize, disconnect, select, send, cancel,
+    pending, workspaceRoots, passwordMinimums, computeErrors, computeStatus, saveAgent, saveServer,
+    authorize, importFrom, changePassword, disconnect: releaseTransport, select, send, cancel,
   };
 }

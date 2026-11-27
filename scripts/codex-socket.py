@@ -2,6 +2,7 @@
 """Run Codex on the same machine as a containerized Orbit Host."""
 
 import os
+import select
 import socketserver
 import subprocess
 import sys
@@ -9,15 +10,23 @@ import sys
 
 class CodexConnection(socketserver.BaseRequestHandler):
     def handle(self):
+        disconnected = select.POLLHUP | getattr(select, "POLLRDHUP", 0)
+        peer = select.poll()
+        peer.register(self.request, disconnected)
         with subprocess.Popen(
             [self.server.codex, "app-server", "--listen", "stdio://"],
             stdin=self.request,
             stdout=self.request,
         ) as process:
-            try:
-                process.wait(timeout=32 * 60)
-            except subprocess.TimeoutExpired:
-                process.kill()
+            while process.poll() is None:
+                if not peer.poll(1000) or process.poll() is not None:
+                    continue
+                # The Host released this connection. Stop even if Codex is busy.
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
 
 
 class CodexServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):

@@ -7,50 +7,81 @@ import { createInterface } from 'node:readline';
 import { setTimeout as wait } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
+import { HostPassword } from '../dist/password.js';
 import { createOrbitRouter } from '../dist/router.js';
 import { OrbitStore } from '../dist/store.js';
 
-test('accepted messages survive a disconnect and reuse their Codex thread after Host restart', { timeout: 10_000 }, async () => {
+test('Host reuses Codex across conversations and recovers threads after disconnects', { timeout: 10_000 }, async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'orbit-')));
   const workspaceRoot = join(dir, 'workspace');
-  await mkdir(workspaceRoot);
+  const otherWorkspace = join(workspaceRoot, 'other');
+  await mkdir(otherWorkspace, { recursive: true });
   const socketPath = process.platform === 'win32' ? '\\\\.\\pipe\\orbit-' + randomUUID() : join(dir, 'codex.sock');
-  const token = 'mock-credential-unused-outside-this-test';
+  const initialPassword = 'mock-password-unused-outside-this-test';
   const dbFile = join(dir, 'orbit.sqlite');
+  let initialized = 0;
   let started = 0;
-  let resumed = 0;
-  let turns = 0;
+  const resumed = [];
+  const turns = new Map();
+  const sockets = new Set();
   const fake = createServer((socket) => {
+    sockets.add(socket);
     const send = (message) => socket.write(JSON.stringify(message) + '\n');
     const input = createInterface({ input: socket });
-    const notify = (method, params) => send({ method, params: { threadId: 'fake-thread', ...params } });
-    let result;
-    socket.on('close', () => clearTimeout(result));
+    const notify = (method, params) => send({ method, params });
+    const timers = new Map();
+    const lastTurn = new Map();
+    socket.on('close', () => {
+      sockets.delete(socket);
+      for (const timer of timers.values()) clearTimeout(timer);
+    });
     input.on('line', (line) => {
       const request = JSON.parse(line);
+      const reply = (result) => send({ id: request.id, result });
       switch (request.method) {
         case 'initialize':
-          send({ id: request.id, result: {} });
+          initialized++;
+          reply({});
           break;
         case 'thread/start':
+          reply({ thread: { id: `fake-thread-${++started}` } });
+          break;
         case 'thread/resume':
-          if (request.method === 'thread/start') started++;
-          else resumed++;
-          send({ id: request.id, result: { thread: { id: 'fake-thread' } } });
+          resumed.push({ threadId: request.params.threadId, instructions: request.params.developerInstructions });
+          reply({ thread: { id: request.params.threadId } });
           break;
-        case 'turn/start':
-          turns++;
-          send({ id: request.id, result: { turn: { id: 'fake-turn' } } });
-          result = setTimeout(() => {
-            notify('item/agentMessage/delta', { itemId: 'reply', delta: 'Orbit ' });
-            notify('item/agentMessage/delta', { itemId: 'reply', delta: 'ready' });
-            notify('turn/completed', { turn: { status: 'completed' } });
-          }, 120);
+        case 'turn/start': {
+          const { cwd, sandboxPolicy, threadId, input: [{ text }] } = request.params;
+          const turnId = `fake-turn-${turns.size + 1}`;
+          turns.set(text, { cwd, sandboxPolicy, threadId, turnId, socket });
+          const delta = (id, value) => notify('item/agentMessage/delta', { threadId, turnId: id, itemId: 'reply', delta: value });
+          const previous = lastTurn.get(threadId);
+          lastTurn.set(threadId, turnId);
+          if (previous) delta(previous, 'late event from the previous turn');
+          if (text === 'Warm') delta(turnId, 'Orbit ');
+          reply({ turn: { id: turnId } });
+          if (text.startsWith('Hold')) break;
+          timers.set(turnId, setTimeout(() => {
+            timers.delete(turnId);
+            if (text === 'Other') {
+              const item = { id: 'other-tool', type: 'mcpToolCall', tool: 'read_fixture' };
+              notify('item/started', { threadId, turnId, item });
+              notify('item/completed', { threadId, turnId, item: { ...item, status: 'completed' } });
+            }
+            if (text !== 'Warm') delta(turnId, 'Orbit ');
+            delta(turnId, text === 'Hello' ? 'ready' : text);
+            notify('turn/completed', { threadId, turn: { id: turnId, status: 'completed' } });
+          }, 120));
           break;
-        case 'turn/interrupt':
-          clearTimeout(result);
-          send({ id: request.id, result: {} });
-          notify('turn/completed', { turn: { status: 'interrupted' } });
+        }
+        case 'turn/interrupt': {
+          const { threadId, turnId } = request.params;
+          clearTimeout(timers.get(turnId));
+          timers.delete(turnId);
+          reply({});
+          notify('turn/completed', { threadId, turn: { id: turnId, status: 'interrupted' } });
+          break;
+        }
       }
     });
   });
@@ -58,10 +89,11 @@ test('accepted messages survive a disconnect and reuse their Codex thread after 
   let store;
   let app;
   try {
-    function open() {
+    async function open() {
       store = new OrbitStore(dbFile);
-      app = createOrbitRouter({ store, token, workspaceRoot, command: '', socket: socketPath });
-      return app.router.createCaller({ token });
+      const password = await HostPassword.open(store, initialPassword, false);
+      app = createOrbitRouter({ store, password, workspaceRoot, command: '', socket: socketPath });
+      return app.router.createCaller({ password: initialPassword });
     }
     async function untilFinished(caller, conversationId, runId) {
       for (let i = 0; i < 240; i++) {
@@ -71,8 +103,13 @@ test('accepted messages survive a disconnect and reuse their Codex thread after 
       }
       assert.fail('Run did not finish');
     }
-    let caller = open();
-    await assert.rejects(app.router.createCaller({ token: 'wrong' }).health(), { code: 'UNAUTHORIZED' });
+    async function untilStarted(text) {
+      for (let i = 0; i < 240 && !turns.has(text); i++) await wait(10);
+      assert.ok(turns.has(text), `Run did not start: ${text}`);
+      return turns.get(text);
+    }
+    let caller = await open();
+    await assert.rejects(app.router.createCaller({ password: 'wrong' }).health(), { code: 'UNAUTHORIZED' });
     const agent = { name: 'Codex', cwd: '', instructions: '', mode: 'read-only' };
     await assert.rejects(caller.agents.create({ ...agent, cwd: '..' }), { code: 'BAD_REQUEST' });
     const clientAgentId = randomUUID();
@@ -88,24 +125,76 @@ test('accepted messages survive a disconnect and reuse their Codex thread after 
     assert.equal(snapshot.messages.length, 2);
     assert.equal(snapshot.messages[1].text, 'Orbit ready');
     assert.deepEqual(store.after(conversationId, cursor).map((event) => event.data.type), ['delta', 'delta', 'run']);
+
+    const { conversationId: other } = await caller.agents.create({
+      ...agent, name: 'Other Agent', cwd: otherWorkspace, mode: 'workspace-write',
+    });
+    function send(text, conversation = conversationId) {
+      return caller.chat.send({ conversationId: conversation, clientMessageId: randomUUID(), text });
+    }
+    const [warm, second] = await Promise.all([send('Warm'), send('Other', other)]);
+    const [warmChat, otherChat] = await Promise.all([
+      untilFinished(caller, conversationId, warm.runId),
+      untilFinished(caller, other, second.runId),
+    ]);
+    assert.equal(warmChat.messages.at(-1).text, 'Orbit Warm');
+    assert.equal(otherChat.messages.at(-1).text, 'Orbit Other');
+    assert.deepEqual(warmChat.tools, []);
+    assert.deepEqual(otherChat.tools.map(({ label, state }) => ({ label, state })), [
+      { label: 'read_fixture', state: 'completed' },
+    ]);
+    assert.equal(turns.get('Hello').socket, turns.get('Warm').socket);
+    assert.equal(turns.get('Hello').threadId, turns.get('Warm').threadId);
+    assert.equal(turns.get('Warm').socket, turns.get('Other').socket);
+    assert.notEqual(turns.get('Warm').threadId, turns.get('Other').threadId);
+    assert.equal(turns.get('Warm').cwd, workspaceRoot);
+    assert.equal(turns.get('Warm').sandboxPolicy.type, 'readOnly');
+    assert.equal(turns.get('Other').cwd, otherWorkspace);
+    assert.deepEqual(turns.get('Other').sandboxPolicy.writableRoots, [otherWorkspace]);
+    assert.deepEqual({ initialized, started, resumed }, { initialized: 1, started: 2, resumed: [] });
+
+    const held = await send('Hold other', other);
+    await untilStarted('Hold other');
     await caller.agents.update({ ...agent, conversationId, name: 'Updated Codex', instructions: 'new role' });
-    assert.equal((await caller.agents.list())[0].name, 'Updated Codex');
+    assert.ok((await caller.agents.list()).some(({ name }) => name === 'Updated Codex'));
+    const changed = await send('New role');
+    const updatedChat = await untilFinished(caller, conversationId, changed.runId);
+    assert.equal(updatedChat.messages.at(-1).text, 'Orbit New role');
+    assert.notEqual(turns.get('New role').socket, turns.get('Hold other').socket);
+    assert.deepEqual(resumed, [{ threadId: 'fake-thread-1', instructions: 'new role' }]);
+    assert.equal((await caller.chat.snapshot({ conversationId: other })).runs.at(-1).state, 'running');
+    await caller.chat.cancel({ conversationId, runId: held.runId });
+    assert.equal((await caller.chat.snapshot({ conversationId: other })).runs.at(-1).state, 'running');
+    await caller.chat.cancel({ conversationId: other, runId: held.runId });
+    assert.equal((await untilFinished(caller, other, held.runId)).runs.at(-1).state, 'interrupted');
+
     await app.stop();
     store.close();
-    caller = open();
-    assert.deepEqual(await caller.chat.snapshot({ conversationId }), snapshot);
-    const followup = await caller.chat.send({ ...input, clientMessageId: randomUUID() });
+    caller = await open();
+    assert.deepEqual(await caller.chat.snapshot({ conversationId }), updatedChat);
+    const followup = await send('After restart');
     const reply = await untilFinished(caller, conversationId, followup.runId);
-    assert.equal(reply.messages[3].text, 'Orbit ready');
-    assert.deepEqual({ started, resumed }, { started: 1, resumed: 1 });
-    const interrupted = await caller.chat.send({ ...input, clientMessageId: randomUUID() });
-    while (turns < 3) await wait(5);
-    await caller.chat.cancel({ conversationId, runId: interrupted.runId });
-    const cancelled = await untilFinished(caller, conversationId, interrupted.runId);
-    assert.equal(cancelled.runs.find((run) => run.id === interrupted.runId).state, 'interrupted');
+    assert.equal(reply.messages.at(-1).text, 'Orbit After restart');
+    assert.equal(initialized, 3);
+    assert.equal(started, 2);
+    assert.equal(resumed.length, 2);
+
+    const failed = await send('Hold before disconnect');
+    const failedOther = await send('Hold other before disconnect', other);
+    const [one, two] = await Promise.all([untilStarted('Hold before disconnect'), untilStarted('Hold other before disconnect')]);
+    assert.equal(one.socket, two.socket);
+    one.socket.destroy();
+    assert.equal((await untilFinished(caller, conversationId, failed.runId)).runs.at(-1).state, 'failed');
+    assert.equal((await untilFinished(caller, other, failedOther.runId)).runs.at(-1).state, 'failed');
+    const recovered = await send('After disconnect');
+    assert.equal((await untilFinished(caller, conversationId, recovered.runId)).messages.at(-1).text, 'Orbit After disconnect');
+    assert.equal(initialized, 4);
+    assert.equal(started, 2);
+    assert.deepEqual(resumed.at(-1), { threadId: 'fake-thread-1', instructions: 'new role' });
   } finally {
     await app?.stop();
     store?.close();
+    for (const socket of sockets) socket.destroy();
     await new Promise((resolve) => fake.close(resolve));
     await rm(dir, { recursive: true, force: true });
   }

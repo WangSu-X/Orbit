@@ -1,3 +1,5 @@
+export const passwordChangedCloseCode = 4001;
+
 export type AgentMode = 'read-only' | 'workspace-write';
 export type HarnessBackend = 'codex';
 export type RunState = 'running' | 'completed' | 'failed' | 'interrupted';

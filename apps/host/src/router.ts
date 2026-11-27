@@ -1,21 +1,26 @@
-import { timingSafeEqual } from 'node:crypto';
 import { on } from 'node:events';
 import { realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { initTRPC, tracked, TRPCError } from '@trpc/server';
 import superjson from 'superjson';
 import { z } from 'zod';
-import { CodexTurn } from './codex.js';
+import { CodexServer } from './codex.js';
+import type { HostPassword } from './password.js';
 import type { OrbitStore } from './store.js';
 
 interface Options {
   store: OrbitStore;
-  token: string;
+  password: HostPassword;
   workspaceRoot: string;
   command: string;
   socket?: string;
 }
-interface Context { token?: string }
+interface Context {
+  password?: string;
+  source?: string;
+  verification?: Promise<AbortSignal | undefined>;
+  revokeOtherClients?: () => void;
+}
 const t = initTRPC.context<Context>().create({ transformer: superjson });
 const conversation = z.object({ conversationId: z.uuid() });
 const agentSettings = z.object({
@@ -26,15 +31,16 @@ const agentSettings = z.object({
   backend: z.literal('codex').default('codex'),
 });
 
-export function createOrbitRouter({ store, token, workspaceRoot, command, socket }: Options) {
-  const workers = new Map<string, { worker: CodexTurn; done: Promise<void> }>();
-  const expected = Buffer.from(token);
-  const authorized = t.procedure.use(({ ctx, next }) => {
-    const received = Buffer.from(ctx.token ?? '');
-    if (received.length !== expected.length || !timingSafeEqual(received, expected)) {
-      throw new TRPCError({ code: 'UNAUTHORIZED', message: 'Host 访问令牌无效。' });
+export function createOrbitRouter({ store, password, workspaceRoot, command, socket }: Options) {
+  const codex = new CodexServer({ cwd: workspaceRoot, command, socket });
+  const workers = new Map<string, { worker: ReturnType<CodexServer['turn']>; done: Promise<void> }>();
+  const authorized = t.procedure.use(async ({ ctx, next }) => {
+    ctx.verification ??= password.verify(ctx.password, ctx.source ?? 'local');
+    const access = await ctx.verification;
+    if (!access || access.aborted) {
+      throw new TRPCError({ code: 'UNAUTHORIZED', message: '密码不正确或已修改。' });
     }
-    return next();
+    return next({ ctx: { access } });
   });
 
   function checkedWorkspace(path: string) {
@@ -55,7 +61,14 @@ export function createOrbitRouter({ store, token, workspaceRoot, command, socket
   }
 
   const router = t.router({
-    health: authorized.query(() => ({ name: 'Orbit Host', version: '0.2.0', workspaceRoot, backend: 'codex' as const, agentSettings: true })),
+    health: authorized.query(() => ({
+      name: 'Orbit Host', version: '0.2.0', workspaceRoot, backend: 'codex' as const,
+      agentSettings: true, passwordMinLength: password.minLength,
+    })),
+    changePassword: authorized.input(z.object({ password: z.string().max(256) })).mutation(async ({ ctx, input }) => {
+      await password.change(input.password, ctx.access);
+      ctx.revokeOtherClients?.();
+    }),
     agents: t.router({
       list: authorized.query(() => store.listAgents()),
       create: authorized.input(agentSettings.extend({ clientAgentId: z.uuid().optional() })).mutation(({ input }) => {
@@ -88,14 +101,14 @@ export function createOrbitRouter({ store, token, workspaceRoot, command, socket
         if (!started) throw new TRPCError({ code: 'CONFLICT', message: '此会话已有一个回合正在运行。' });
         if (started.duplicate) return { runId: started.runId };
         const { runId, assistantId } = started;
-        let worker: CodexTurn;
+        let worker: ReturnType<CodexServer['turn']>;
         try {
-          worker = new CodexTurn({ cwd, command, socket });
+          worker = codex.turn({ ...agent, cwd });
         } catch (error) {
           store.finish(agent.conversationId, runId, 'failed', (error as Error).message.slice(0, 600));
           return { runId };
         }
-        const done = worker.execute({ ...agent, cwd }, input.text, {
+        const done = worker.execute(input.text, {
           thread: (id) => store.saveThread(agent.conversationId, id),
           delta: (text) => store.delta(agent.conversationId, assistantId, text),
           tool: (id, label, state) => store.tool(agent.conversationId, { id: `${runId}:${id}`, runId, label, state }),
@@ -113,24 +126,27 @@ export function createOrbitRouter({ store, token, workspaceRoot, command, socket
         }
       }),
       events: authorized.input(conversation.extend({ lastEventId: z.string().regex(/^\d{1,15}$/).optional() }))
-        .subscription(async function* ({ input, signal }) {
+        .subscription(async function* ({ input, signal, ctx }) {
           agentFor(input.conversationId);
           let cursor = Number(input.lastEventId ?? 0);
-          const wake = on(store.changes, input.conversationId, { signal });
+          const active = signal ? AbortSignal.any([signal, ctx.access]) : ctx.access;
+          if (active.aborted) return;
+          const wake = on(store.changes, input.conversationId, { signal: active });
           try {
-            while (!signal?.aborted) {
+            while (!active.aborted) {
               const events = store.after(input.conversationId, cursor);
               if (!events.length) {
                 if ((await wake.next()).done) return;
                 continue;
               }
               for (const event of events) {
+                if (active.aborted) return;
                 cursor = event.seq;
                 yield tracked(String(cursor), event);
               }
             }
           } catch (error) {
-            if (!signal?.aborted) throw error;
+            if (!active.aborted) throw error;
           } finally {
             await wake.return?.();
           }
@@ -140,7 +156,7 @@ export function createOrbitRouter({ store, token, workspaceRoot, command, socket
   return {
     router,
     async stop() {
-      for (const { worker } of workers.values()) worker.close();
+      codex.close();
       await Promise.allSettled([...workers.values()].map(({ done }) => done));
     },
   };

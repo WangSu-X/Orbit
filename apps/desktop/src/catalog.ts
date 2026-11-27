@@ -1,16 +1,19 @@
+import { isTauri } from '@tauri-apps/api/core';
 import type { AgentMode, HarnessBackend } from '@orbit/host/protocol';
 
 export interface ServerInput {
   name: string;
-  host: string;
-  username: string;
-  sshPort: number;
-  hostPort: number;
-  identityFile: string;
-  forwardedPort: number;
+  address: string;
 }
 
 export interface ServerProfile extends ServerInput { id: string }
+type LegacyServer = {
+  id: string;
+  name?: string;
+  host?: string;
+  hostPort?: number;
+  forwardedPort?: number;
+};
 
 export interface AgentSettings {
   name: string;
@@ -40,7 +43,7 @@ export interface Catalog {
 }
 
 export const emptyServer: ServerInput = {
-  name: '', host: '', username: '', sshPort: 22, hostPort: 8787, identityFile: '', forwardedPort: 18787,
+  name: '', address: '',
 };
 
 export const emptyAgent: AgentInput = {
@@ -54,24 +57,31 @@ export function loadCatalog(): Catalog {
   try {
     const saved = localStorage.getItem(storageKey);
     if (saved) {
-      const catalog = JSON.parse(saved) as Catalog;
-      if (Array.isArray(catalog?.servers) && Array.isArray(catalog?.agents)) return catalog;
+      const catalog = JSON.parse(saved) as Omit<Catalog, 'servers'> & { servers: (ServerProfile | LegacyServer)[] };
+      if (Array.isArray(catalog?.servers) && Array.isArray(catalog?.agents)) {
+        return {
+          ...catalog,
+          servers: catalog.servers.map((server) => 'address' in server ? server : migrateServer(server)),
+        };
+      }
     }
-    const profile = JSON.parse(localStorage.getItem('orbit.profile') || 'null') as Partial<ServerInput> | null;
-    if (profile?.host && profile.username) {
-      const { host, username } = profile;
-      initial.servers.push({
-        id: crypto.randomUUID(), host, username,
-        name: profile.name || host,
-        sshPort: profile.sshPort ?? 22,
-        hostPort: profile.hostPort ?? 8787,
-        identityFile: profile.identityFile ?? '',
-        forwardedPort: profile.forwardedPort ?? 18787,
-      });
+    const profile = JSON.parse(localStorage.getItem('orbit.profile') || 'null') as Omit<LegacyServer, 'id'> | null;
+    if (profile?.host) {
+      initial.servers.push(migrateServer({ ...profile, id: crypto.randomUUID() }));
       saveCatalog(initial);
     }
   } catch { /* A profile can be created when local storage is unavailable. */ }
   return initial;
+}
+
+function migrateServer(server: LegacyServer): ServerProfile {
+  let host = server.host;
+  if (host === '::1' || host === '[::1]') host = 'localhost';
+  else if (host?.includes(':') && !host.startsWith('[')) host = `[${host}]`;
+  const address = isTauri() && host
+    ? `${host}:${server.hostPort ?? 8787}`
+    : `127.0.0.1:${server.forwardedPort ?? 18787}`;
+  return { id: server.id, name: server.name || host || '本机', address: normalizeServerAddress(address) };
 }
 
 export function saveCatalog(catalog: Catalog) {
@@ -87,12 +97,35 @@ export function agentSettings({ name, backend, cwd, instructions, mode }: AgentS
   return { name, backend, cwd, instructions, mode };
 }
 
-export function sameEndpoint(a: ServerInput, b: ServerInput, native: boolean) {
-  return native
-    ? a.host.toLowerCase() === b.host.toLowerCase() && a.username === b.username && a.sshPort === b.sshPort && a.hostPort === b.hostPort
-    : a.forwardedPort === b.forwardedPort;
+export function normalizeServerAddress(value: string) {
+  const invalid = '请输入有效的服务器地址。';
+  const address = value.trim();
+  if (!address || address.length > 2048 || /[?#\\\s]/.test(address)) throw new Error(invalid);
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(address);
+  const authority = address.split('/')[0];
+  let url: URL;
+  try { url = new URL(hasScheme ? address : `wss://${address}`); }
+  catch { throw new Error(invalid); }
+  if (url.username || url.password || url.port === '0' || !['/', '/orbit', '/orbit/'].includes(url.pathname)) {
+    throw new Error(invalid);
+  }
+  const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+  if (url.protocol === 'https:') url.protocol = 'wss:';
+  if (url.protocol === 'http:') url.protocol = 'ws:';
+  if (!hasScheme) {
+    if (loopback) url.protocol = 'ws:';
+    if (!/:\d+$/.test(authority)) url.port = '8787';
+    else if (loopback && !url.port && authority.endsWith(':443')) url.port = '443';
+  }
+  if (url.protocol === 'ws:' && !loopback) throw new Error('远程 Compute 需要使用 wss:// 地址。');
+  if (url.protocol === 'ws:' && url.hostname === '[::1]' && isTauri()) {
+    throw new Error('桌面客户端请使用 localhost 或 wss:// 地址。');
+  }
+  if (url.protocol !== 'ws:' && url.protocol !== 'wss:') throw new Error(invalid);
+  url.pathname = '/orbit';
+  return url.href;
 }
 
-export function serverAddress(server: ServerProfile, native: boolean) {
-  return native ? `${server.username}@${server.host}:${server.sshPort}` : `127.0.0.1:${server.forwardedPort}`;
+export function serverAddress({ address }: ServerProfile) {
+  return new URL(address).origin;
 }
