@@ -4,7 +4,7 @@ import {
   Download, Folder, LockKeyhole, Menu, MessageCircle, Monitor, Orbit, Plus, Search, Settings2, Terminal, X,
 } from 'lucide-vue-next';
 import { computed, nextTick, reactive, ref, watch } from 'vue';
-import { emptyAgent, emptyServer, serverAddress } from './catalog';
+import { emptyAgent, emptyServer, normalizeServerAddress, serverAddress } from './catalog';
 import type { ServerProfile } from './catalog';
 import type { CodexSession } from '@orbit/host/protocol';
 import { messageFor, useOrbit } from './orbit';
@@ -17,7 +17,7 @@ const {
   sessions, activeSession, activeChatKey, historyLoading, externalRunning, watchOnly,
 } = orbit;
 type Page = 'chats' | 'agents' | 'compute';
-type Panel = 'agent' | 'remove-agent' | 'server' | 'access' | 'password' | 'sessions';
+type Panel = 'agent' | 'remove-agent' | 'server' | 'remove-server' | 'access' | 'password' | 'sessions';
 type AccessMode = 'chat' | 'connect' | 'import';
 const pages = [
   { id: 'chats', label: '聊天', icon: MessageCircle },
@@ -26,6 +26,11 @@ const pages = [
 ] as const;
 const page = ref<Page>('chats');
 const agentSearch = ref('');
+const computeSearch = ref('');
+const visibleServers = computed(() => {
+  const query = computeSearch.value.trim().toLowerCase();
+  return servers.value.filter(({ name, address }) => name.toLowerCase().includes(query) || address.toLowerCase().includes(query));
+});
 const visibleAgents = computed(() => {
   const query = agentSearch.value.trim().toLowerCase();
   if (!query) return agents.value;
@@ -41,6 +46,11 @@ const server = reactive({ ...emptyServer });
 const agentId = ref<string>();
 const agentHasAdvanced = ref(false);
 const serverId = ref<string>();
+const editingServer = computed(() => servers.value.find(({ id }) => id === serverId.value));
+const needsServerPassword = computed(() => {
+  try { return normalizeServerAddress(server.address) !== editingServer.value?.address; }
+  catch { return true; }
+});
 const previouslyConfiguredServer = ref<string | null>(null);
 const serverBack = ref<'agent' | 'compute'>('compute');
 const accessMode = ref<AccessMode>('chat');
@@ -85,6 +95,7 @@ const title = computed(() => {
   if (panel.value === 'agent') return agentId.value ? 'Agent 设置' : '新建 Agent';
   if (panel.value === 'remove-agent') return '删除 Agent';
   if (panel.value === 'server') return serverId.value ? '编辑 Compute' : '添加 Compute';
+  if (panel.value === 'remove-server') return '删除 Compute';
   if (panel.value === 'password') return '修改服务器密码';
   if (panel.value === 'sessions') return '选择 Session';
   return accessMode.value === 'import' ? '导入 Agent' : '连接 Compute';
@@ -228,6 +239,7 @@ async function saveServer() {
   dialogError.value = '';
   try {
     const id = await orbit.saveServer({ ...server }, password.value, serverId.value);
+    if (!serverId.value) computeSearch.value = '';
     password.value = '';
     if (serverBack.value === 'agent' && id !== agent.serverId) {
       agent.serverId = id;
@@ -235,6 +247,17 @@ async function saveServer() {
     }
     if (serverBack.value === 'agent') openPanel('agent');
     else dialog.value?.close();
+  } catch (cause) { dialogError.value = messageFor(cause); }
+  finally { saving.value = false; }
+}
+
+async function removeServer() {
+  if (!serverId.value || saving.value) return;
+  saving.value = true;
+  dialogError.value = '';
+  try {
+    await orbit.removeServer(serverId.value);
+    dialog.value?.close();
   } catch (cause) { dialogError.value = messageFor(cause); }
   finally { saving.value = false; }
 }
@@ -572,13 +595,17 @@ function select(id: string) {
         </template>
 
         <template v-else>
+          <label v-if="servers.length" class="search-field">
+            <Search :size="17" /><input v-model="computeSearch" type="search" aria-label="搜索 Compute" placeholder="搜索 Compute 名称或地址" />
+          </label>
           <div v-if="!servers.length" class="management-empty">
             <span class="directory-icon compute-icon"><Monitor :size="27" :stroke-width="1.65" /></span>
             <h2>还没有 Compute</h2>
             <p>使用地址和密码连接已运行 Orbit Host 的机器。</p>
           </div>
+          <p v-else-if="!visibleServers.length" class="no-results" role="status">找不到匹配的 Compute。</p>
           <ul v-else class="directory-list" aria-label="全部 Compute">
-            <li v-for="item in servers" :key="item.id" class="directory-card">
+            <li v-for="item in visibleServers" :key="item.id" class="directory-card">
               <div class="directory-card-head">
                 <span class="directory-icon compute-icon"><Monitor :size="23" :stroke-width="1.7" /></span>
                 <div class="directory-identity">
@@ -680,13 +707,24 @@ function select(id: string) {
 
       <form v-else-if="panel === 'server'" class="form" @submit.prevent="saveServer">
         <label>服务器地址<input v-model="server.address" data-initial-focus placeholder="127.0.0.1:8787" required spellcheck="false" maxlength="2048" /></label>
-        <label v-if="!serverId">服务器密码<input v-model="password" type="password" autocomplete="current-password" required minlength="4" maxlength="256" /></label>
+        <label v-if="needsServerPassword">服务器密码<input v-model="password" type="password" autocomplete="current-password" required minlength="4" maxlength="256" /></label>
         <label>Compute 名称 <small>可选</small><input v-model="server.name" placeholder="例如 开发服务器" maxlength="80" /></label>
+        <p v-if="serverId && needsServerPassword" class="form-hint">保存后，绑定的 Agent 将连接到新地址。</p>
         <p v-if="dialogError" class="form-error" role="alert">{{ dialogError }}</p>
         <div class="dialog-actions">
+          <button v-if="serverId" type="button" class="secondary danger-action" :disabled="saving" @click="openPanel('remove-server')">删除 Compute</button>
           <button v-if="serverBack === 'agent'" type="button" class="secondary" :disabled="saving" @click="openPanel('agent')"><ChevronLeft :size="16" />返回</button>
           <button v-else type="button" class="secondary" :disabled="saving" @click="closeDialog">取消</button>
           <button class="primary" type="submit" :disabled="saving">{{ saving ? '正在连接…' : serverId ? '保存 Compute' : '连接' }}<ChevronRight :size="17" /></button>
+        </div>
+      </form>
+
+      <form v-else-if="panel === 'remove-server'" class="form" @submit.prevent="removeServer">
+        <p class="form-hint">删除「{{ editingServer?.name }}」的本机连接配置。关联 Agent 可以重新选择 Compute，服务器上的会话可在重新连接后导入。</p>
+        <p v-if="dialogError" class="form-error" role="alert">{{ dialogError }}</p>
+        <div class="dialog-actions">
+          <button type="button" class="secondary" data-initial-focus :disabled="saving" @click="openPanel('server')">返回</button>
+          <button class="primary" type="submit" :disabled="saving">{{ saving ? '正在删除…' : '确认删除' }}</button>
         </div>
       </form>
 

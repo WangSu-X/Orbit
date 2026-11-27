@@ -170,7 +170,7 @@ export function useOrbit() {
     return operation;
   }
 
-  function openServer(server: ServerProfile, password: string) {
+  function openServer(server: ServerProfile, password: string, loadAgents = true) {
     const existing = links.get(server.id);
     if (existing?.password === password) return existing.opening ?? Promise.resolve(existing);
     if (existing) releaseTransport(server.id);
@@ -198,7 +198,7 @@ export function useOrbit() {
       password, verified: false, supportsSettings: false, supportsRemoval: false,
     };
     links.set(server.id, link);
-    return verifyServer(server, link, true);
+    return verifyServer(server, link, loadAgents);
   }
 
   function currentTarget() {
@@ -315,7 +315,7 @@ export function useOrbit() {
         try {
           const remote = await link.rpc.agents.create.mutate({ ...requested, clientAgentId: agent.id }, { signal: AbortSignal.timeout(7000) });
           chat = { conversationId: remote.conversationId, applied: signature(requested) };
-          agent.chats[server.id] = chat;
+          if (servers.value.some((item) => item.id === server.id)) agent.chats[server.id] = chat;
         } finally {
           const remaining = (creatingAgents.get(agent.id) ?? 1) - 1;
           if (remaining) creatingAgents.set(agent.id, remaining);
@@ -460,32 +460,65 @@ export function useOrbit() {
     if (catalog.selectedId === id) await select(catalog.agents[0]?.id ?? null);
   }
 
+  function forgetServer(id: string) {
+    releaseTransport(id);
+    workspaceRoots.delete(id);
+    passwordMinimums.delete(id);
+    for (const agent of agents.value) delete agent.chats[id];
+  }
+
+  async function removeServer(id: string) {
+    const wasActive = activeServer.value?.id === id;
+    forgetServer(id);
+    for (const agent of agents.value) {
+      if (agent.serverId !== id) continue;
+      agent.serverId = null;
+      agent.cwd = '';
+    }
+    catalog.servers = servers.value.filter((item) => item.id !== id);
+    if (wasActive) await select();
+  }
+
   async function saveServer(input: ServerInput, password: string, id?: string) {
     const existing = servers.value.find((item) => item.id === id);
     const address = normalizeServerAddress(input.address);
     const profile = { name: input.name.trim() || new URL(address).host, address };
     if (servers.value.some((other) => other.id !== id && other.address === address)) throw new Error('该服务器已添加。');
-    if (existing) {
-      if (existing.address !== address) {
-        if (agents.value.some((agent) => agent.chats[existing.id])) {
-          throw new Error('这个地址已有私聊记录。请新增 Compute，再在 Agent 设置里切换。');
-        }
-        releaseTransport(existing.id);
-        workspaceRoots.delete(existing.id);
-        passwordMinimums.delete(existing.id);
-      }
-      Object.assign(existing, profile);
+    if (existing?.address === address) {
+      existing.name = profile.name;
       return existing.id;
     }
 
+    if (password.length < 4 || password.length > 256) throw new Error('请输入服务器密码。');
     const server = { ...profile, id: crypto.randomUUID() };
+    let remoteAgents: Agent[];
     try {
-      await authorize(server, password);
+      const link = await openServer(server, password, false);
+      remoteAgents = await link.rpc.agents.list.query(undefined, { signal: AbortSignal.timeout(6500) });
     } catch (cause) {
-      computeErrors.delete(server.id);
+      forgetServer(server.id);
       throw cause;
     }
-    catalog.servers.push(server);
+
+    if (existing) {
+      const wasActive = activeServer.value?.id === existing.id;
+      const remoteConversations = new Set(remoteAgents.map(({ conversationId }) => conversationId));
+      for (const agent of agents.value) {
+        const previous = agent.chats[existing.id];
+        const matches = previous && remoteConversations.has(previous.conversationId);
+        if (matches) agent.chats[server.id] = previous;
+        if (agent.serverId !== existing.id) continue;
+        agent.serverId = server.id;
+        if (!matches) agent.cwd = '';
+      }
+      forgetServer(existing.id);
+      catalog.servers = servers.value.map((item) => item.id === existing.id ? server : item);
+      importAgents(server.id, remoteAgents);
+      if (wasActive) await select();
+    } else {
+      catalog.servers.push(server);
+      importAgents(server.id, remoteAgents);
+    }
     return server.id;
   }
 
@@ -565,7 +598,7 @@ export function useOrbit() {
 
   return {
     servers, agents, activeAgent, activeServer, agentStatus, ready, error, timeline, currentRun, loading, sending,
-    pending, workspaceRoots, passwordMinimums, computeErrors, computeStatus, saveAgent, removeAgent, saveServer,
+    pending, workspaceRoots, passwordMinimums, computeErrors, computeStatus, saveAgent, removeAgent, saveServer, removeServer,
     authorize, importFrom, changePassword, disconnect: releaseTransport, select, send, cancel,
     sessions, activeSession, activeChatKey, historyLoading, externalRunning, watchOnly,
     switchSession, discoverSessions, addSession, loadOlder,
