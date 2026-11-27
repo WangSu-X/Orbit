@@ -5,4 +5,4 @@ target/
 .DS_Store
 *.sqlite*
 
-apps/desktop/src-tauri/gen/
+/Orbit/Desktop/src-tauri/gen/
