@@ -3,6 +3,28 @@ export const passwordChangedCloseCode = 4001;
 export type AgentMode = 'read-only' | 'workspace-write';
 export type HarnessBackend = 'codex';
 export type RunState = 'running' | 'completed' | 'failed' | 'interrupted';
+export const sessionPageSize = 10;
+
+export interface Session {
+  id: string;
+  title: string;
+  threadId: string | null;
+  source: 'orbit' | 'codex';
+  cwd: string | null;
+  attached: boolean;
+}
+
+export interface CodexSession {
+  threadId: string;
+  title: string;
+  cwd: string;
+  updatedAt: number;
+}
+
+export interface HistoryCursor {
+  time: string;
+  row: number;
+}
 
 export interface Agent {
   id: string;
@@ -26,6 +48,7 @@ export interface Run {
   id: string;
   state: RunState;
   error: string | null;
+  external?: boolean;
 }
 
 export interface Tool {
@@ -51,4 +74,5 @@ export interface Timeline {
   runs: Run[];
   tools: Tool[];
   lastSeq: number;
+  before: HistoryCursor | null;
 }

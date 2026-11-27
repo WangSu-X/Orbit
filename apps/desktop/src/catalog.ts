@@ -28,6 +28,7 @@ export interface AgentInput extends AgentSettings { serverId: string | null }
 export interface PrivateChat {
   conversationId: string;
   applied: string;
+  sessionId?: string;
 }
 
 export interface LocalAgent extends AgentInput {

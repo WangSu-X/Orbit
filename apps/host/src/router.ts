@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { on } from 'node:events';
 import { realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
@@ -6,6 +7,7 @@ import superjson from 'superjson';
 import { z } from 'zod';
 import { CodexServer } from './codex.js';
 import type { HostPassword } from './password.js';
+import { codexSession, SessionHistory } from './session-history.js';
 import type { OrbitStore } from './store.js';
 
 interface Options {
@@ -23,6 +25,8 @@ interface Context {
 }
 const t = initTRPC.context<Context>().create({ transformer: superjson });
 const conversation = z.object({ conversationId: z.uuid() });
+const sessionScope = conversation.extend({ sessionId: z.uuid().optional() });
+const historyCursor = z.object({ time: z.iso.datetime(), row: z.number().int().positive() });
 const agentSettings = z.object({
   name: z.string().trim().min(1).max(80),
   cwd: z.string().trim().max(2048),
@@ -33,6 +37,7 @@ const agentSettings = z.object({
 
 export function createOrbitRouter({ store, password, workspaceRoot, command, socket }: Options) {
   const codex = new CodexServer({ cwd: workspaceRoot, command, socket });
+  const history = new SessionHistory(store, codex);
   const workers = new Map<string, { worker: ReturnType<CodexServer['turn']>; done: Promise<void> }>();
   const authorized = t.procedure.use(async ({ ctx, next }) => {
     ctx.verification ??= password.verify(ctx.password, ctx.source ?? 'local');
@@ -58,6 +63,19 @@ export function createOrbitRouter({ store, password, workspaceRoot, command, soc
     const agent = store.agent(id);
     if (!agent) throw new TRPCError({ code: 'NOT_FOUND', message: '找不到此会话。' });
     return agent;
+  }
+
+  function sessionFor({ conversationId, sessionId = conversationId }: z.infer<typeof sessionScope>) {
+    const session = store.session(conversationId, sessionId);
+    if (!session) throw new TRPCError({ code: 'NOT_FOUND', message: '找不到此 Channel 下的 Session。' });
+    return session;
+  }
+
+  function discoverable(thread: unknown) {
+    const session = codexSession(thread);
+    if (!session) return;
+    try { return { ...session, cwd: checkedWorkspace(session.cwd) }; }
+    catch { return undefined; }
   }
 
   const router = t.router({
@@ -86,55 +104,100 @@ export function createOrbitRouter({ store, password, workspaceRoot, command, soc
         store.updateAgent(conversationId, { ...settings, cwd });
       }),
     }),
-    chat: t.router({
-      snapshot: authorized.input(conversation).query(({ input }) => {
+    sessions: t.router({
+      list: authorized.input(conversation).query(({ input }) => {
         agentFor(input.conversationId);
-        return store.snapshot(input.conversationId);
+        return store.sessions(input.conversationId);
       }),
-      send: authorized.input(conversation.extend({
+      discover: authorized.input(conversation.extend({ cursor: z.string().max(2048).optional() })).query(async ({ input }) => {
+        agentFor(input.conversationId);
+        const result = await codex.query('thread/list', { cursor: input.cursor, limit: 30, sortKey: 'updated_at', sortDirection: 'desc' });
+        return {
+          sessions: (Array.isArray(result.data) ? result.data : []).flatMap((thread) => {
+            const session = discoverable(thread);
+            return session ? [session] : [];
+          }),
+          cursor: typeof result.nextCursor === 'string' ? result.nextCursor : null,
+        };
+      }),
+      create: authorized.input(conversation.extend({ title: z.string().trim().min(1).max(100) })).mutation(({ input }) => {
+        agentFor(input.conversationId);
+        return store.createSession(input.conversationId, randomUUID(), input.title);
+      }),
+      attach: authorized.input(conversation.extend({ threadId: z.string().min(1).max(200) })).mutation(async ({ input }) => {
+        agentFor(input.conversationId);
+        const result = await codex.query('thread/read', { threadId: input.threadId, includeTurns: false });
+        const thread = discoverable(result.thread);
+        if (!thread || thread.threadId !== input.threadId) {
+          throw new TRPCError({ code: 'NOT_FOUND', message: '找不到工作根目录内的 Codex Session。' });
+        }
+        return store.attachSession(input.conversationId, thread);
+      }),
+    }),
+    chat: t.router({
+      snapshot: authorized.input(sessionScope.extend({ before: historyCursor.optional() })).query(({ input }) =>
+        history.page(input.conversationId, sessionFor(input), input.before)),
+      send: authorized.input(sessionScope.extend({
         clientMessageId: z.uuid(),
         text: z.string().trim().min(1).max(32_000),
-      })).mutation(({ input }) => {
+        continueImported: z.boolean().optional(),
+      })).mutation(async ({ input }) => {
         const agent = agentFor(input.conversationId);
-        const cwd = checkedWorkspace(agent.cwd);
-        const started = store.begin(agent.conversationId, input.clientMessageId, input.text);
+        const session = sessionFor(input);
+        const duplicate = store.existingRun(agent.conversationId, session.id, input.clientMessageId);
+        if (duplicate) return { runId: duplicate };
+        const cwd = checkedWorkspace(session.cwd ?? agent.cwd);
+        if (session.attached || session.source === 'codex') {
+          if (!input.continueImported) throw new TRPCError({ code: 'PRECONDITION_FAILED', message: '请先选择继续对话。' });
+        }
+        if (session.source === 'codex') {
+          const [result] = await Promise.all([
+            codex.query('thread/read', { threadId: session.threadId, includeTurns: false }),
+            history.page(agent.conversationId, session),
+          ]);
+          const observed = result.thread as { status?: { type?: string } } | undefined;
+          if (observed?.status?.type === 'active' || store.hasExternalRun(session.id)) {
+            throw new TRPCError({ code: 'CONFLICT', message: 'Codex 正在执行此 Session，请在当前回合结束后继续。' });
+          }
+        }
+        const started = store.begin(agent.conversationId, session.id, input.clientMessageId, input.text);
         if (!started) throw new TRPCError({ code: 'CONFLICT', message: '此会话已有一个回合正在运行。' });
         if (started.duplicate) return { runId: started.runId };
         const { runId, assistantId } = started;
         let worker: ReturnType<CodexServer['turn']>;
         try {
-          worker = codex.turn({ ...agent, cwd });
+          worker = codex.turn({ ...agent, cwd, threadId: session.threadId });
         } catch (error) {
-          store.finish(agent.conversationId, runId, 'failed', (error as Error).message.slice(0, 600));
+          store.finish(session.id, runId, 'failed', (error as Error).message.slice(0, 600));
           return { runId };
         }
         const done = worker.execute(input.text, {
-          thread: (id) => store.saveThread(agent.conversationId, id),
-          delta: (text) => store.delta(agent.conversationId, assistantId, text),
-          tool: (id, label, state) => store.tool(agent.conversationId, { id: `${runId}:${id}`, runId, label, state }),
+          thread: (id) => store.saveThread(session.id, id),
+          turn: (id) => store.saveProviderTurn(runId, id),
+          delta: (text) => store.delta(session.id, runId, assistantId, text),
+          tool: (id, label, state) => store.tool(session.id, { id: `${runId}:${id}`, runId, label, state }),
         })
-          .then(({ state, error }) => store.finish(agent.conversationId, runId, state, error))
-          .catch((error: Error) => store.finish(agent.conversationId, runId, 'failed', error.message.slice(0, 600)))
+          .then(({ state, error }) => store.finish(session.id, runId, state, error))
+          .catch((error: Error) => store.finish(session.id, runId, 'failed', error.message.slice(0, 600)))
           .finally(() => workers.delete(runId));
         workers.set(runId, { worker, done });
         return { runId };
       }),
-      cancel: authorized.input(conversation.extend({ runId: z.uuid() })).mutation(async ({ input }) => {
-        const timeline = store.snapshot(input.conversationId);
-        if (timeline.runs.some((run) => run.id === input.runId && run.state === 'running')) {
+      cancel: authorized.input(sessionScope.extend({ runId: z.uuid() })).mutation(async ({ input }) => {
+        if (store.activeRun(sessionFor(input).id, input.runId)) {
           await workers.get(input.runId)?.worker.cancel();
         }
       }),
-      events: authorized.input(conversation.extend({ lastEventId: z.string().regex(/^\d{1,15}$/).optional() }))
+      events: authorized.input(sessionScope.extend({ lastEventId: z.string().regex(/^\d{1,15}$/).optional() }))
         .subscription(async function* ({ input, signal, ctx }) {
-          agentFor(input.conversationId);
+          const session = sessionFor(input);
           let cursor = Number(input.lastEventId ?? 0);
           const active = signal ? AbortSignal.any([signal, ctx.access]) : ctx.access;
           if (active.aborted) return;
-          const wake = on(store.changes, input.conversationId, { signal: active });
+          const wake = on(store.changes, session.id, { signal: active });
           try {
             while (!active.aborted) {
-              const events = store.after(input.conversationId, cursor);
+              const events = store.after(session.id, cursor);
               if (!events.length) {
                 if ((await wake.next()).done) return;
                 continue;

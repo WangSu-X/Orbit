@@ -1,20 +1,22 @@
 <script setup lang="ts">
 import {
-  ArrowDown, ArrowRight, ArrowUp, Bot, Check, ChevronLeft, ChevronRight, CircleAlert, CircleStop,
+  ArrowDown, ArrowRight, ArrowUp, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, CircleStop,
   Download, Folder, LockKeyhole, Menu, MessageCircle, Monitor, Orbit, Plus, Search, Settings2, Terminal, X,
 } from 'lucide-vue-next';
 import { computed, nextTick, reactive, ref, watch } from 'vue';
 import { emptyAgent, emptyServer, serverAddress } from './catalog';
 import type { ServerProfile } from './catalog';
+import type { CodexSession } from '@orbit/host/protocol';
 import { messageFor, useOrbit } from './orbit';
 
 const orbit = useOrbit();
 const {
   servers, agents, activeAgent, activeServer, agentStatus, ready, error, timeline, currentRun,
   loading, sending, pending, workspaceRoots, computeStatus, computeErrors, passwordMinimums,
+  sessions, activeSession, activeChatKey, historyLoading, externalRunning, watchOnly,
 } = orbit;
 type Page = 'chats' | 'agents' | 'compute';
-type Panel = 'agent' | 'server' | 'access' | 'password';
+type Panel = 'agent' | 'server' | 'access' | 'password' | 'sessions';
 type AccessMode = 'chat' | 'connect' | 'import';
 const pages = [
   { id: 'chats', label: '聊天', icon: MessageCircle },
@@ -48,18 +50,24 @@ const minimumPasswordLength = computed(() => (accessTarget.value && passwordMini
 const sidebar = ref(false);
 const scrollArea = ref<HTMLDivElement>();
 const pinnedToBottom = ref(true);
-let scrollTop = 0;
+const scrollPositions = new Map<string, { top: number; pinned: boolean }>();
+const foundSessions = ref<CodexSession[]>([]);
+const sessionCursor = ref<string | null>(null);
+const discovering = ref(false);
+const searchedSessions = ref(false);
+const sessionTitle = ref('');
+const historyError = ref('');
 const drafts = reactive(new Map<string, string>());
-const draftKey = computed(() => activeAgent.value ? `${activeAgent.value.id}:${activeAgent.value.serverId ?? ''}` : '');
+const draftKey = activeChatKey;
 const draft = computed({
   get: () => drafts.get(draftKey.value) ?? '',
   set: (value: string) => { if (draftKey.value) drafts.set(draftKey.value, value); },
 });
 const retrying = computed(() => Boolean(pending.value));
 const canSend = computed(() => ready.value && !sending.value
-  && (retrying.value || (!currentRun.value && Boolean(draft.value.trim()))));
+  && !watchOnly.value && !externalRunning.value && (retrying.value || (!currentRun.value && Boolean(draft.value.trim()))));
 const switchingServer = computed(() => Boolean(agentId.value && previouslyConfiguredServer.value && previouslyConfiguredServer.value !== agent.serverId));
-const currentWorkspace = computed(() => activeAgent.value?.cwd || (activeServer.value && workspaceRoots.get(activeServer.value.id)) || '');
+const currentWorkspace = computed(() => activeSession.value?.cwd || activeAgent.value?.cwd || (activeServer.value && workspaceRoots.get(activeServer.value.id)) || '');
 const connectionLabel = computed(() => ({
   offline: '未连接', connecting: '正在连接', online: '已连接', reconnecting: '正在重连',
 })[agentStatus.value]);
@@ -68,13 +76,15 @@ const turns = computed(() => {
   const data = new Map(timeline.value.runs.map((run) => [run.id, { ...run, messages: [] as typeof timeline.value.messages, tools: [] as typeof timeline.value.tools }]));
   for (const message of timeline.value.messages) data.get(message.runId)?.messages.push(message);
   for (const tool of timeline.value.tools) data.get(tool.runId)?.tools.push(tool);
-  return [...data.values()];
+  const order = new Set(timeline.value.messages.map(({ runId }) => runId));
+  return Array.from(order, (id) => data.get(id)).filter((turn) => turn !== undefined);
 });
 const timeFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
 const title = computed(() => {
   if (panel.value === 'agent') return agentId.value ? 'Agent 设置' : '新建 Agent';
   if (panel.value === 'server') return serverId.value ? '编辑 Compute' : '添加 Compute';
   if (panel.value === 'password') return '修改服务器密码';
+  if (panel.value === 'sessions') return '选择 Session';
   return accessMode.value === 'import' ? '导入 Agent' : '连接 Compute';
 });
 
@@ -83,13 +93,14 @@ function computeName(id: string | null) {
 }
 
 function navigate(next: Page) {
-  if (page.value === 'chats' && scrollArea.value) scrollTop = scrollArea.value.scrollTop;
+  if (next === page.value) {
+    sidebar.value = false;
+    return;
+  }
+  if (page.value === 'chats') saveScroll(activeChatKey.value);
   page.value = next;
   sidebar.value = false;
-  if (next === 'chats') void nextTick(() => {
-    if (pinnedToBottom.value) scrollLatest();
-    else if (scrollArea.value) scrollArea.value.scrollTop = scrollTop;
-  });
+  if (next === 'chats') restoreScroll(activeChatKey.value);
 }
 
 function scrollLatest(behavior: ScrollBehavior = 'instant') {
@@ -97,10 +108,55 @@ function scrollLatest(behavior: ScrollBehavior = 'instant') {
 }
 function updateScroll() {
   const el = scrollArea.value;
-  if (el) pinnedToBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 74;
+  if (!el) return;
+  pinnedToBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 74;
+  if (el.scrollTop < 30 && !pinnedToBottom.value && !historyError.value) void loadHistory();
 }
-watch(draftKey, () => { pinnedToBottom.value = true; void nextTick(() => scrollLatest()); });
-watch(() => timeline.value.lastSeq, () => { if (pinnedToBottom.value) void nextTick(() => scrollLatest()); });
+
+function saveScroll(key: string) {
+  if (key && scrollArea.value) scrollPositions.set(key, { top: scrollArea.value.scrollTop, pinned: pinnedToBottom.value });
+}
+
+function restoreScroll(key: string) {
+  const position = scrollPositions.get(key);
+  pinnedToBottom.value = position?.pinned ?? true;
+  void nextTick(() => {
+    if (activeChatKey.value !== key) return;
+    if (!position || position.pinned) scrollLatest();
+    else if (scrollArea.value) scrollArea.value.scrollTop = position.top;
+  });
+}
+
+async function loadHistory() {
+  const area = scrollArea.value;
+  if (!area || !ready.value || !timeline.value.before || historyLoading.value) return;
+  const key = activeChatKey.value;
+  const bounds = area.getBoundingClientRect();
+  const anchor = Array.from(area.querySelectorAll<HTMLElement>('[data-message-id]'))
+    .find((item) => item.getBoundingClientRect().bottom > bounds.top);
+  const anchorId = anchor?.dataset.messageId;
+  const anchorTop = anchor?.getBoundingClientRect().top;
+  const oldHeight = area.scrollHeight;
+  pinnedToBottom.value = false;
+  historyError.value = '';
+  try {
+    const loaded = await orbit.loadOlder();
+    await nextTick();
+    if (!loaded || activeChatKey.value !== key || scrollArea.value !== area) return;
+    const restored = Array.from(area.querySelectorAll<HTMLElement>('[data-message-id]'))
+      .find((item) => item.dataset.messageId === anchorId);
+    area.scrollTop += restored && anchorTop !== undefined ? restored.getBoundingClientRect().top - anchorTop : area.scrollHeight - oldHeight;
+  } catch (cause) { if (activeChatKey.value === key) historyError.value = messageFor(cause); }
+}
+
+watch(activeChatKey, (key, old) => {
+  saveScroll(old);
+  historyError.value = '';
+  restoreScroll(key);
+}, { flush: 'sync' });
+watch(() => [timeline.value.lastSeq, timeline.value.messages.at(-1)?.id, timeline.value.messages.at(-1)?.text], () => {
+  if (pinnedToBottom.value) void nextTick(() => scrollLatest());
+});
 
 function openPanel(next: Panel) {
   panel.value = next;
@@ -237,6 +293,38 @@ async function changePassword() {
   finally { saving.value = false; }
 }
 
+function openSessions() {
+  foundSessions.value = [];
+  sessionCursor.value = null;
+  searchedSessions.value = false;
+  sessionTitle.value = '';
+  openPanel('sessions');
+}
+
+async function searchSessions() {
+  discovering.value = true;
+  dialogError.value = '';
+  try {
+    const result = await orbit.discoverSessions(sessionCursor.value ?? undefined);
+    if (panel.value !== 'sessions' || !dialog.value?.open) return;
+    foundSessions.value.push(...result.sessions.filter((item) => !foundSessions.value.some(({ threadId }) => threadId === item.threadId)));
+    sessionCursor.value = result.cursor;
+    searchedSessions.value = true;
+  } catch (cause) { dialogError.value = messageFor(cause); }
+  finally { discovering.value = false; }
+}
+
+async function selectSession(choice: { id: string } | { title: string } | { threadId: string }) {
+  saving.value = true;
+  dialogError.value = '';
+  try {
+    if ('id' in choice) await orbit.switchSession(choice.id);
+    else await orbit.addSession(choice);
+    dialog.value?.close();
+  } catch (cause) { dialogError.value = messageFor(cause); }
+  finally { saving.value = false; }
+}
+
 async function send() {
   if (!canSend.value || !draftKey.value) return;
   const key = draftKey.value;
@@ -321,6 +409,11 @@ function select(id: string) {
           <span class="mode"><LockKeyhole v-if="activeAgent.mode === 'read-only'" :size="13" /><Terminal v-else :size="13" />
             {{ activeAgent.mode === 'read-only' ? '只读' : '可写工作目录' }}
           </span>
+          <button v-if="sessions.length" type="button" class="secondary compact session-trigger"
+            aria-label="选择 Session" :title="activeSession?.title || '选择 Session'"
+            :disabled="agentStatus !== 'online'" @click="openSessions">
+            <span>{{ activeSession?.title || 'Session' }}</span><ChevronDown :size="14" />
+          </button>
           <button type="button" class="icon-button" aria-label="Agent 设置" title="Agent 设置" @click="editAgent(activeAgent.id)"><Settings2 :size="19" /></button>
         </template>
         <div v-else class="header-title"><h1>聊天</h1></div>
@@ -346,22 +439,28 @@ function select(id: string) {
           <div v-if="!turns.length && connecting" class="chat-empty" role="status"><span class="pulse"></span>{{ agentStatus === 'reconnecting' ? '正在重连' : '正在打开私聊' }}</div>
           <div v-else-if="!turns.length" class="chat-empty">
             <span class="chat-empty-icon"><MessageCircle :size="23" /></span>
-            <h2>给 {{ activeAgent.name }} 发条消息</h2>
-            <p v-if="ready">任务会在选定的远程目录中执行。</p>
-            <p v-else>{{ activeServer ? '连接后即可开始私聊。' : '选择一台 Compute 来运行此 Agent。' }}</p>
+            <h2>{{ watchOnly ? '此 Session 暂无消息' : `给 ${activeAgent.name} 发条消息` }}</h2>
+            <p v-if="ready && !watchOnly">任务会在选定的远程目录中执行。</p>
+            <p v-else-if="!ready">{{ activeServer ? '连接后即可开始私聊。' : '选择一台 Compute 来运行此 Agent。' }}</p>
             <button v-if="!ready" type="button" class="primary" @click="connectAgent">{{ activeServer ? '连接 Agent' : '配置 Compute' }}<ArrowRight :size="16" /></button>
           </div>
           <div v-else class="message-list">
+            <div v-if="timeline.before" class="history-control">
+              <button type="button" class="secondary compact" :disabled="!ready || historyLoading" @click="loadHistory">
+                {{ historyLoading ? '正在加载…' : '加载更早消息' }}
+              </button>
+              <p v-if="historyError" class="form-error" role="status">{{ historyError }}</p>
+            </div>
             <section v-for="turn in turns" :key="turn.id" class="turn">
               <template v-for="message in turn.messages" :key="message.id">
-                <div v-if="message.role === 'user'" class="user-message">
+                <div v-if="message.role === 'user'" class="user-message" :data-message-id="message.id">
                   <div class="user-bubble">{{ message.text }}</div><time :datetime="message.createdAt">{{ timeFormat.format(new Date(message.createdAt)) }}</time>
                 </div>
-                <div v-else class="assistant-message">
+                <div v-else class="assistant-message" :data-message-id="message.id">
                   <span class="agent-avatar"><Bot :size="18" :stroke-width="1.8" /></span>
                   <div class="assistant-content">
                     <div class="sender"><strong>{{ activeAgent.name }}</strong><time :datetime="message.createdAt">{{ timeFormat.format(new Date(message.createdAt)) }}</time></div>
-                    <div v-if="turn.tools.length" class="tools">
+                    <div v-if="turn.tools.length && turn.messages.find(({ role }) => role === 'assistant')?.id === message.id" class="tools">
                       <div v-for="tool in turn.tools" :key="tool.id" class="tool" :class="tool.state">
                         <Terminal :size="15" /><code :title="tool.label">{{ tool.label }}</code>
                         <Check v-if="tool.state === 'completed'" :size="15" />
@@ -376,6 +475,15 @@ function select(id: string) {
                   </div>
                 </div>
               </template>
+              <div v-if="turn.external && !turn.messages.some(({ role }) => role === 'assistant')" class="external-progress">
+                <div v-if="turn.tools.length" class="tools">
+                  <div v-for="tool in turn.tools" :key="tool.id" class="tool" :class="tool.state">
+                    <Terminal :size="15" /><code :title="tool.label">{{ tool.label }}</code>
+                  </div>
+                </div>
+                <p v-if="turn.error" class="turn-error">{{ turn.error }}</p>
+                <div v-else-if="turn.state === 'running'" class="running"><span class="pulse"></span>正在运行</div>
+              </div>
             </section>
           </div>
         </div>
@@ -386,12 +494,17 @@ function select(id: string) {
             <span>{{ connecting ? '正在连接 Agent…' : 'Agent 未连接' }}</span>
             <button v-if="!connecting" type="button" class="secondary" @click="connectAgent">连接 Agent</button>
           </div>
+          <div v-else-if="watchOnly || externalRunning" class="offline-composer">
+            <span>{{ externalRunning ? 'Codex 正在执行当前回合' : '正在监看 Codex Session' }}</span>
+            <button v-if="watchOnly" type="button" class="secondary" :disabled="externalRunning" @click="orbit.continueSession">继续对话</button>
+          </div>
           <form v-else class="composer" @submit.prevent="send">
             <textarea v-model="draft" aria-label="消息" :placeholder="'发消息给 ' + activeAgent.name + '…'"
               :disabled="retrying" rows="2" maxlength="32000" @keydown="composerKey"></textarea>
             <div class="composer-controls">
               <span v-if="retrying">此消息待确认，可重新发送</span>
               <span v-else>Enter 发送 · Shift + Enter 换行</span>
+              <button v-if="(activeSession?.attached || activeSession?.source === 'codex') && !currentRun && !retrying" type="button" class="secondary compact" @click="orbit.watchSession">监看</button>
               <button v-if="currentRun && !retrying" class="send stop" type="button" aria-label="停止当前回合" title="停止当前回合" @click="stop"><CircleStop :size="19" /></button>
               <button v-else class="send" type="submit" :aria-label="retrying ? '重新发送' : '发送消息'" :title="retrying ? '重新发送' : '发送消息'" :disabled="!canSend"><ArrowUp :size="20" /></button>
             </div>
@@ -512,6 +625,35 @@ function select(id: string) {
           <button class="primary" type="submit">{{ agentId ? '保存设置' : '创建 Agent' }}<ChevronRight :size="17" /></button>
         </div>
       </form>
+
+      <div v-else-if="panel === 'sessions'" class="form">
+        <ul class="session-choices" aria-label="Channel 的 Session">
+          <li v-for="item in sessions" :key="item.id">
+            <button type="button" class="secondary session-choice" :aria-current="activeSession?.id === item.id ? 'true' : undefined"
+              :disabled="saving" @click="selectSession({ id: item.id })">
+              <span>{{ item.title }}</span><Check v-if="activeSession?.id === item.id" :size="16" />
+            </button>
+          </li>
+        </ul>
+        <form class="session-create" @submit.prevent="selectSession({ title: sessionTitle.trim() || 'Session ' + (sessions.length + 1) })">
+          <input v-model="sessionTitle" aria-label="新 Session 名称" placeholder="Session 名称（可选）" maxlength="100" />
+          <button type="submit" class="secondary" :disabled="saving">新建 Session</button>
+        </form>
+        <div class="session-discovery">
+          <button v-if="!searchedSessions || sessionCursor" type="button" class="secondary" :disabled="discovering || saving" @click="searchSessions">
+            {{ discovering ? '正在查找…' : searchedSessions ? '加载更多 Codex Session' : '查找已有 Codex Session' }}
+          </button>
+          <p v-if="searchedSessions && !foundSessions.length && !sessionCursor" class="form-hint">工作根目录内没有可显示的 Codex Session。</p>
+          <ul v-if="foundSessions.length" class="session-choices" aria-label="已有 Codex Session">
+            <li v-for="item in foundSessions" :key="item.threadId">
+              <button type="button" class="secondary session-choice" :disabled="saving" @click="selectSession({ threadId: item.threadId })">
+                <span>{{ item.title }}</span><small :title="item.cwd">{{ item.cwd }}</small>
+              </button>
+            </li>
+          </ul>
+        </div>
+        <p v-if="dialogError" class="form-error" role="alert">{{ dialogError }}</p>
+      </div>
 
       <form v-else-if="panel === 'server'" class="form" @submit.prevent="saveServer">
         <label>服务器地址<input v-model="server.address" data-initial-focus placeholder="127.0.0.1:8787" required spellcheck="false" maxlength="2048" /></label>

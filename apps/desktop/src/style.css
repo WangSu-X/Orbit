@@ -78,7 +78,7 @@ button svg, span svg, p svg { flex: none; }
 .secondary:not(:disabled):hover { background: #ede8dc; }
 .banner { display: flex; align-items: center; gap: 8px; flex: none; margin: 10px 20px 0; padding: 3px 6px 3px 11px; min-height: 37px; font-size: 12px; border: 1px solid #edc6b6; border-radius: 9px; background: #fff4ea; color: #822d1c; }
 .banner span { flex: 1; overflow-wrap: anywhere; }
-.message-scroll { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: auto; scrollbar-gutter: stable both-edges; }
+.message-scroll { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: auto; overflow-anchor: none; scrollbar-gutter: stable both-edges; }
 .message-list { width: min(100%, 790px); margin: 0 auto; padding: 29px 28px 8px; min-width: 0; }
 .turn { margin-bottom: 29px; }
 .user-message { display: flex; flex-direction: column; align-items: end; gap: 5px; margin-bottom: 19px; }
@@ -165,6 +165,18 @@ dialog::backdrop { background: #211f1a55; backdrop-filter: blur(2px); }
 .management-count { font-size: 12px; color: var(--muted); white-space: nowrap; }
 .management-header .primary { flex: none; }
 .management-scroll { flex: 1; min-height: 0; overflow: auto; padding: 20px clamp(16px, 3vw, 32px) 32px; }
+.session-trigger { max-width: min(27vw, 200px); }
+.session-trigger span, .session-choice span, .session-choice small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.session-trigger svg, .session-choice svg { flex: none; }
+.session-choices { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; max-height: 30vh; overflow: auto; }
+.session-choice { width: 100%; justify-content: space-between; text-align: left; }
+.session-choice small { color: var(--muted); max-width: 45%; }
+.session-choice[aria-current="true"] { border-color: var(--accent); }
+.session-create { display: flex; gap: 8px; }
+.session-create input { flex: 1; min-width: 0; }
+.session-discovery { display: grid; gap: 8px; }
+.history-control { display: grid; justify-items: center; gap: 5px; margin-bottom: 18px; }
+.external-progress { margin: 0 0 16px 42px; }
 .search-field { display: flex; align-items: center; gap: 8px; max-width: 315px; width: 100%; min-height: 37px; color: var(--muted); border: 1px solid #ded9ca; border-radius: 8px; background: #fffdf7; padding: 0 10px; margin-bottom: 18px; }
 .search-field:focus-within { border-color: #b37760; }
 .search-field input { background: transparent; border: 0; outline: 0; color: var(--ink); min-width: 0; width: 100%; font-size: 13px; }

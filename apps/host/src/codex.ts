@@ -7,14 +7,19 @@ import type { Agent, RunState, Tool } from './protocol.js';
 
 type Json = Record<string, unknown>;
 type Notification = { method: string; params?: Json; id?: number | string };
-type Reply = { id: number | string; result?: Json; error?: { message?: string } };
+type Reply = { id: number | string; result?: Json; error?: { code?: number; message?: string } };
 type ExecutionSettings = Pick<Agent, 'cwd' | 'instructions' | 'mode'>;
 type ThreadOwner = ExecutionSettings & { threadId: string | null };
 type ServerOptions = { cwd: string; command: string; socket?: string };
 type TurnResult = { state: RunState; error: string | null };
 
+export class CodexRpcError extends Error {
+  constructor(message: string, readonly code?: number) { super(message); }
+}
+
 export interface CodexEvents {
   thread: (id: string) => void;
+  turn: (id: string) => void;
   delta: (text: string) => void;
   tool: (id: string, label: string, state: Tool['state']) => void;
 }
@@ -84,7 +89,7 @@ class CodexConnection {
     } else if (typeof message.id === 'number') {
       const request = this.pending.get(message.id);
       this.pending.delete(message.id);
-      if (message.error) request?.reject(new Error(message.error.message || 'Codex 请求失败。'));
+      if (message.error) request?.reject(new CodexRpcError(message.error.message || 'Codex 请求失败。', message.error.code));
       else request?.resolve(message.result ?? {});
     }
   }
@@ -250,6 +255,7 @@ class CodexTurn {
         throw error;
       }
       this.turnId = turn.id;
+      events.turn(turn.id);
       for (const message of early) handle(turn.id, message);
       early.length = 0;
       if (this.cancelling) void this.sendInterrupt().catch(() => {});
@@ -331,7 +337,6 @@ export class CodexServer {
   constructor(private readonly options: ServerOptions) {}
 
   turn(agent: ThreadOwner) {
-    if (this.stopped) throw new Error('Codex App Server 已停止。');
     // A loaded thread keeps its original instructions. Let other active turns finish
     // on the old connection while a fresh server loads the updated settings from Host.
     if (this.current?.settingsChanged(agent)) {
@@ -339,6 +344,22 @@ export class CodexServer {
       this.current = undefined;
       previous.retire();
     }
+    return new CodexTurn(this.connection(), agent);
+  }
+
+  async query(method: 'thread/list' | 'thread/read' | 'thread/turns/list', params: Json) {
+    const connection = this.connection();
+    const release = connection.retain();
+    try {
+      await connection.ready();
+      return await connection.request(method, params);
+    } finally {
+      release();
+    }
+  }
+
+  private connection() {
+    if (this.stopped) throw new Error('Codex App Server 已停止。');
     if (!this.current) {
       const connection = new CodexConnection(this.options, () => {
         this.connections.delete(connection);
@@ -347,7 +368,7 @@ export class CodexServer {
       this.current = connection;
       this.connections.add(connection);
     }
-    return new CodexTurn(this.current, agent);
+    return this.current;
   }
 
   close() {

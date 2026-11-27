@@ -1,5 +1,5 @@
 import { passwordChangedCloseCode } from '@orbit/host/protocol';
-import type { Agent, Timeline, TimelineEvent } from '@orbit/host/protocol';
+import type { Agent, Session, Timeline, TimelineEvent } from '@orbit/host/protocol';
 import type { AppRouter } from '@orbit/host/router';
 import { createTRPCClient, createWSClient, wsLink } from '@trpc/client';
 import superjson from 'superjson';
@@ -7,7 +7,7 @@ import { computed, onUnmounted, reactive, ref, shallowReactive, watch } from 'vu
 import { agentSettings, loadCatalog, normalizeServerAddress, saveCatalog, signature } from './catalog';
 import type { AgentInput, LocalAgent, ServerInput, ServerProfile } from './catalog';
 
-const blankTimeline = (): Timeline => ({ messages: [], runs: [], tools: [], lastSeq: 0 });
+const blankTimeline = (): Timeline => ({ messages: [], runs: [], tools: [], lastSeq: 0, before: null });
 
 function rpcLink(address: string, password: string, callback: { open: () => void; close: (cause?: { code?: number }) => void }) {
   const ws = createWSClient({
@@ -48,19 +48,31 @@ export function useOrbit() {
   const loading = ref(false);
   const error = ref('');
   const conversationId = ref<string>();
-  const currentRun = computed(() => timeline.value.runs.find(({ state }) => state === 'running'));
-  const activeChatKey = computed(() => activeServer.value && conversationId.value
-    ? `${activeServer.value.id}:${conversationId.value}` : '');
-  const unacknowledged = shallowReactive(new Map<string, { conversationId: string; clientMessageId: string; text: string }>());
+  const sessions = ref<Session[]>([]);
+  const sessionId = ref<string>();
+  const activeSession = computed(() => sessions.value.find(({ id }) => id === sessionId.value));
+  const currentRun = computed(() => timeline.value.runs.find(({ state, external }) => state === 'running' && !external));
+  const externalRunning = computed(() => timeline.value.runs.some(({ state, external }) => state === 'running' && external));
+  const activeChatKey = computed(() => activeServer.value && conversationId.value && sessionId.value
+    ? `${activeServer.value.id}:${conversationId.value}:${sessionId.value}` : '');
+  const continued = shallowReactive(new Set<string>());
+  const watchOnly = computed(() => Boolean((activeSession.value?.attached || activeSession.value?.source === 'codex') && !continued.has(activeChatKey.value)));
+  const historyLoading = ref(false);
+  const sessionOnline = ref(false);
+  const cache = new Map<string, Timeline>();
+  const unacknowledged = shallowReactive(new Map<string, {
+    conversationId: string; sessionId: string; clientMessageId: string; text: string; continueImported: boolean;
+  }>());
   const requestsInFlight = shallowReactive(new Set<string>());
   const sending = computed(() => requestsInFlight.has(activeChatKey.value));
   const pending = computed(() => unacknowledged.get(activeChatKey.value));
   const agentStatus = computed(() => activeServer.value ? computeStatus(activeServer.value.id) : 'offline');
-  const ready = computed(() => Boolean(conversationId.value && agentStatus.value === 'online' && !loading.value));
+  const ready = computed(() => sessionOnline.value && agentStatus.value === 'online' && !loading.value);
   const workspaceRoots = shallowReactive(new Map<string, string>());
 
   const links = new Map<string, Link>();
   let selectionGeneration = 0;
+  let sessionGeneration = 0;
   let subscription: { unsubscribe: () => void } | undefined;
 
   function computeStatus(id: string): Status {
@@ -114,7 +126,9 @@ export function useOrbit() {
     else computeErrors.delete(id);
     if (activeServer.value?.id === id) {
       ++selectionGeneration;
+      ++sessionGeneration;
       unsubscribe();
+      sessionOnline.value = false;
       loading.value = false;
       error.value = message ?? '';
     }
@@ -181,15 +195,100 @@ export function useOrbit() {
     return verifyServer(server, link, true);
   }
 
+  function currentTarget() {
+    const server = activeServer.value;
+    const id = conversationId.value;
+    const link = server && links.get(server.id);
+    if (!server || !id || !link) throw new Error('请先连接 Agent。');
+    return { server, link, conversationId: id };
+  }
+
+  function mergePage(older: Timeline, newer: Timeline): Timeline {
+    const messages = new Map(older.messages.map((item) => [item.id, item]));
+    for (const item of newer.messages) messages.set(item.id, item);
+    const runs = new Map(older.runs.map((item) => [item.id, item]));
+    for (const item of newer.runs) runs.set(item.id, item);
+    const tools = new Map(older.tools.map((item) => [item.id, item]));
+    for (const item of newer.tools) tools.set(item.id, item);
+    return {
+      messages: [...messages.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt)),
+      runs: [...runs.values()], tools: [...tools.values()],
+      lastSeq: newer.lastSeq, before: older.before,
+    };
+  }
+
+  function replaceTimeline(next: Timeline) {
+    timeline.value = next;
+    if (activeChatKey.value) cache.set(activeChatKey.value, timeline.value);
+  }
+
+  async function fillGap(latest: Timeline, previous: Timeline | undefined, fetch: (before: NonNullable<Timeline['before']>) => Promise<Timeline>, isCurrent: () => boolean) {
+    let joined = latest;
+    if (!previous?.messages.length) return joined;
+    const previousIds = new Set(previous.messages.map(({ id }) => id));
+    const overlaps = () => joined.messages.some(({ id }) => previousIds.has(id));
+    while (joined.before && !overlaps()) {
+      const page = await fetch(joined.before);
+      if (!isCurrent()) return joined;
+      joined = mergePage(page, joined);
+    }
+    const first = joined.messages[0];
+    const prevFirst = previous.messages[0];
+    return overlaps() && prevFirst && first && prevFirst.createdAt <= first.createdAt ? mergePage(previous, joined) : joined;
+  }
+
+  async function openSession(id: string) {
+    const target = currentTarget();
+    const generation = ++sessionGeneration;
+    const { server, link, conversationId } = target;
+    const isCurrent = () => generation === sessionGeneration && activeChatKey.value === `${server.id}:${conversationId}:${id}`
+      && links.get(server.id) === link;
+    unsubscribe();
+    sessionOnline.value = false;
+    sessionId.value = id;
+    historyLoading.value = false;
+    loading.value = true;
+    error.value = '';
+    const key = activeChatKey.value;
+    const previous = cache.get(key);
+    timeline.value = previous ?? blankTimeline();
+    try {
+      const input = { conversationId, sessionId: id };
+      const latest = await link.rpc.chat.snapshot.query(input, { signal: AbortSignal.timeout(12_000) });
+      if (!isCurrent()) return;
+      const joined = await fillGap(latest, previous, (before) =>
+        link.rpc.chat.snapshot.query({ ...input, before }, { signal: AbortSignal.timeout(12_000) }), isCurrent);
+      if (!isCurrent()) return;
+      replaceTimeline(joined);
+      subscription = link.rpc.chat.events.subscribe({ ...input, lastEventId: String(latest.lastSeq) }, {
+        onData(event) { if (isCurrent()) apply(event.data); },
+        onError(cause) { if (isCurrent()) error.value = messageFor(cause); },
+      });
+      sessionOnline.value = true;
+    } catch (cause) {
+      if (isCurrent()) {
+        error.value = messageFor(cause);
+        if (!previous) sessionId.value = undefined;
+      }
+    } finally {
+      if (generation === sessionGeneration) loading.value = false;
+    }
+  }
+
   async function select(id = catalog.selectedId ?? undefined, retain = false) {
     const generation = ++selectionGeneration;
+    ++sessionGeneration;
     unsubscribe();
+    sessionOnline.value = false;
     if (!retain || catalog.selectedId !== id) {
+      sessionId.value = undefined;
       conversationId.value = undefined;
+      sessions.value = [];
       timeline.value = blankTimeline();
     }
     catalog.selectedId = id ?? null;
     loading.value = false;
+    historyLoading.value = false;
     const agent = activeAgent.value;
     const server = activeServer.value;
     if (!agent || !server) return;
@@ -198,56 +297,115 @@ export function useOrbit() {
     const requested = agentSettings(agent);
     loading.value = true;
     error.value = '';
-    const isCurrent = () => generation === selectionGeneration && activeAgent.value?.id === agent.id && activeServer.value?.id === server.id;
+    const isCurrent = () => generation === selectionGeneration && activeAgent.value?.id === agent.id
+      && activeServer.value?.id === server.id && links.get(server.id) === link;
 
     try {
       await link.opening;
-      if (!isCurrent() || links.get(server.id) !== link) return;
+      if (!isCurrent()) return;
       let chat = agent.chats[server.id];
       if (!chat) {
         const remote = await link.rpc.agents.create.mutate({ ...requested, clientAgentId: agent.id }, { signal: AbortSignal.timeout(7000) });
         chat = { conversationId: remote.conversationId, applied: signature(requested) };
         agent.chats[server.id] = chat;
       }
-      let deferred = false;
-      if (chat.applied !== signature(requested)) {
-        if (!link.supportsSettings) throw new Error('此服务器需要升级 Orbit Host 才能同步 Agent 配置。');
+      const selection = chat;
+      async function saveSettings() {
+        if (!isCurrent() || selection.applied === signature(requested)) return;
+        if (!link?.supportsSettings) throw new Error('此服务器需要升级 Orbit Host 才能同步 Agent 配置。');
         try {
-          await link.rpc.agents.update.mutate({ ...requested, conversationId: chat.conversationId }, { signal: AbortSignal.timeout(7000) });
-          agent.chats[server.id].applied = signature(requested);
+          await link.rpc.agents.update.mutate({ ...requested, conversationId: selection.conversationId }, { signal: AbortSignal.timeout(7000) });
+          selection.applied = signature(requested);
+          if (isCurrent() && error.value === '当前回合结束后会同步 Agent 的新配置。') error.value = '';
         } catch (cause) {
           if ((cause as { data?: { code?: string } }).data?.code !== 'CONFLICT') throw cause;
-          deferred = true;
+          if (!isCurrent()) return;
+          error.value = '当前回合结束后会同步 Agent 的新配置。';
+          window.setTimeout(() => { void saveSettings().catch((failure) => { if (isCurrent()) error.value = messageFor(failure); }); }, 2000);
         }
       }
-      if (!isCurrent() || links.get(server.id) !== link) return;
-      const id = chat.conversationId;
-      const snapshot = await link.rpc.chat.snapshot.query({ conversationId: id }, { signal: AbortSignal.timeout(10_000) });
-      if (!isCurrent() || links.get(server.id) !== link) return;
-      if (deferred && !snapshot.runs.some(({ state }) => state === 'running')) {
-        void select(agent.id, true);
-        return;
-      }
-      if (deferred) error.value = '本次回合完成后会同步 Agent 的新配置。';
-      conversationId.value = id;
-      timeline.value = snapshot;
-      subscription = link.rpc.chat.events.subscribe({ conversationId: id, lastEventId: String(snapshot.lastSeq) }, {
-        onData(event) {
-          if (!isCurrent() || links.get(server.id) !== link) return;
-          apply(event.data);
-          if (deferred && !currentRun.value) void select(agent.id, true);
-        },
-        onError(cause) { if (isCurrent() && links.get(server.id) === link) error.value = messageFor(cause); },
-      });
+      await saveSettings();
+      const listed = await link.rpc.sessions.list.query({ conversationId: chat.conversationId }, { signal: AbortSignal.timeout(8000) });
+      if (!isCurrent()) return;
+      conversationId.value = chat.conversationId;
+      sessions.value = listed;
+      const selected = listed.find(({ id }) => id === chat.sessionId) ?? listed[0];
+      if (selected) await openSession(selected.id);
     } catch (cause) {
-      if (isCurrent()) {
-        conversationId.value = undefined;
-        error.value = messageFor(cause);
-      }
+      if (isCurrent()) error.value = messageFor(cause);
     } finally {
       if (isCurrent()) loading.value = false;
     }
   }
+
+  async function switchSession(id: string) {
+    if (!sessions.value.some((item) => item.id === id)) return;
+    const { server } = currentTarget();
+    const chat = activeAgent.value?.chats[server.id];
+    if (chat) chat.sessionId = id;
+    await openSession(id);
+  }
+
+  async function discoverSessions(cursor?: string) {
+    const { link, conversationId } = currentTarget();
+    return link.rpc.sessions.discover.query({ conversationId, cursor }, { signal: AbortSignal.timeout(12_000) });
+  }
+
+  async function addSession(choice: { title: string } | { threadId: string }) {
+    const { link, conversationId } = currentTarget();
+    const generation = selectionGeneration;
+    const added = 'title' in choice
+      ? await link.rpc.sessions.create.mutate({ conversationId, ...choice }, { signal: AbortSignal.timeout(10_000) })
+      : await link.rpc.sessions.attach.mutate({ conversationId, ...choice }, { signal: AbortSignal.timeout(12_000) });
+    if (generation !== selectionGeneration) return;
+    if (!sessions.value.some(({ id }) => id === added.id)) sessions.value.push(added);
+    await switchSession(added.id);
+  }
+
+  async function loadOlder() {
+    const before = timeline.value.before;
+    const id = sessionId.value;
+    if (!before || !id || !ready.value || historyLoading.value) return false;
+    const { link, conversationId } = currentTarget();
+    const generation = sessionGeneration;
+    historyLoading.value = true;
+    try {
+      const page = await link.rpc.chat.snapshot.query({ conversationId, sessionId: id, before }, { signal: AbortSignal.timeout(12_000) });
+      if (generation !== sessionGeneration) return false;
+      replaceTimeline(mergePage(page, timeline.value));
+      return page.messages.length > 0;
+    } finally {
+      if (generation === sessionGeneration) historyLoading.value = false;
+    }
+  }
+
+  let refreshing = false;
+  const refreshTimer = window.setInterval(async () => {
+    if (refreshing || !ready.value || activeSession.value?.source !== 'codex' || currentRun.value) return;
+    const generation = sessionGeneration;
+    const id = activeSession.value.id;
+    refreshing = true;
+    try {
+      const { link, conversationId } = currentTarget();
+      const fetch = (before?: NonNullable<Timeline['before']>) =>
+        link.rpc.chat.snapshot.query({ conversationId, sessionId: id, before }, { signal: AbortSignal.timeout(12_000) });
+      const isCurrent = () => generation === sessionGeneration;
+      const latest = await fetch();
+      if (!isCurrent()) return;
+      const page = await fillGap(latest, timeline.value, fetch, isCurrent);
+      if (!isCurrent()) return;
+      const external = new Set(page.runs.filter(({ external }) => external).map(({ id }) => id));
+      const existing = timeline.value;
+      replaceTimeline(mergePage(existing, {
+        messages: page.messages.filter(({ runId }) => external.has(runId)),
+        runs: page.runs.filter(({ id }) => external.has(id)),
+        tools: page.tools.filter(({ runId }) => external.has(runId)),
+        lastSeq: existing.lastSeq, before: existing.before,
+      }));
+    } catch (cause) {
+      if (generation === sessionGeneration) error.value = messageFor(cause);
+    } finally { refreshing = false; }
+  }, 4000);
 
   function saveAgent(input: AgentInput, id?: string) {
     const name = input.name.trim();
@@ -326,16 +484,23 @@ export function useOrbit() {
   }
 
   onUnmounted(() => {
+    window.clearInterval(refreshTimer);
+    ++selectionGeneration;
+    ++sessionGeneration;
     for (const id of links.keys()) releaseTransport(id);
   });
 
   async function send(text: string) {
     const id = conversationId.value;
+    const selected = sessionId.value;
     const server = activeServer.value;
     const link = server && links.get(server.id);
     const key = activeChatKey.value;
-    if (!id || !ready.value || !link || sending.value) return false;
-    const request = pending.value ?? { conversationId: id, clientMessageId: crypto.randomUUID(), text };
+    if (!id || !selected || !ready.value || !link || sending.value || watchOnly.value || externalRunning.value) return false;
+    const request = pending.value ?? {
+      conversationId: id, sessionId: selected, clientMessageId: crypto.randomUUID(), text,
+      continueImported: continued.has(key),
+    };
     if (!request.text.trim()) return false;
     unacknowledged.set(key, request);
     requestsInFlight.add(key);
@@ -355,8 +520,8 @@ export function useOrbit() {
   async function cancel() {
     const server = activeServer.value;
     const link = server && links.get(server.id);
-    if (ready.value && link && conversationId.value && currentRun.value) {
-      await link.rpc.chat.cancel.mutate({ conversationId: conversationId.value, runId: currentRun.value.id }, { signal: AbortSignal.timeout(10_000) });
+    if (ready.value && link && conversationId.value && sessionId.value && currentRun.value) {
+      await link.rpc.chat.cancel.mutate({ conversationId: conversationId.value, sessionId: sessionId.value, runId: currentRun.value.id }, { signal: AbortSignal.timeout(10_000) });
     }
   }
 
@@ -364,5 +529,9 @@ export function useOrbit() {
     servers, agents, activeAgent, activeServer, agentStatus, ready, error, timeline, currentRun, loading, sending,
     pending, workspaceRoots, passwordMinimums, computeErrors, computeStatus, saveAgent, saveServer,
     authorize, importFrom, changePassword, disconnect: releaseTransport, select, send, cancel,
+    sessions, activeSession, activeChatKey, historyLoading, externalRunning, watchOnly,
+    switchSession, discoverSessions, addSession, loadOlder,
+    continueSession: () => continued.add(activeChatKey.value),
+    watchSession: () => continued.delete(activeChatKey.value),
   };
 }
