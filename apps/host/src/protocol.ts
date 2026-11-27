@@ -12,6 +12,7 @@ export interface Session {
   source: 'orbit' | 'codex';
   cwd: string | null;
   attached: boolean;
+  canContinue?: boolean;
 }
 
 export interface CodexSession {
@@ -19,6 +20,7 @@ export interface CodexSession {
   title: string;
   cwd: string;
   updatedAt: number;
+  canContinue?: boolean;
 }
 
 export interface HistoryCursor {

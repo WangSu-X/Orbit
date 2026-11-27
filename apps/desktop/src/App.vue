@@ -406,8 +406,8 @@ function select(id: string) {
               <span v-if="currentWorkspace" :title="currentWorkspace" class="workspace-path"><Folder :size="13" /><span>{{ currentWorkspace }}</span></span>
             </p>
           </div>
-          <span class="mode"><LockKeyhole v-if="activeAgent.mode === 'read-only'" :size="13" /><Terminal v-else :size="13" />
-            {{ activeAgent.mode === 'read-only' ? '只读' : '可写工作目录' }}
+          <span class="mode"><LockKeyhole v-if="activeSession?.canContinue === false || activeAgent.mode === 'read-only'" :size="13" /><Terminal v-else :size="13" />
+            {{ activeSession?.canContinue === false ? '只读历史' : activeAgent.mode === 'read-only' ? '只读' : '可写工作目录' }}
           </span>
           <button v-if="sessions.length" type="button" class="secondary compact session-trigger"
             aria-label="选择 Session" :title="activeSession?.title || '选择 Session'"
@@ -495,8 +495,8 @@ function select(id: string) {
             <button v-if="!connecting" type="button" class="secondary" @click="connectAgent">连接 Agent</button>
           </div>
           <div v-else-if="watchOnly || externalRunning" class="offline-composer">
-            <span>{{ externalRunning ? 'Codex 正在执行当前回合' : '正在监看 Codex Session' }}</span>
-            <button v-if="watchOnly" type="button" class="secondary" :disabled="externalRunning" @click="orbit.continueSession">继续对话</button>
+            <span>{{ activeSession?.canContinue === false ? '此 Session 的工作目录不在 Host 工作根目录内，可以查看历史。' : externalRunning ? 'Codex 正在执行当前回合' : '正在监看 Codex Session' }}</span>
+            <button v-if="watchOnly && activeSession?.canContinue !== false" type="button" class="secondary" :disabled="externalRunning" @click="orbit.continueSession">继续对话</button>
           </div>
           <form v-else class="composer" @submit.prevent="send">
             <textarea v-model="draft" aria-label="消息" :placeholder="'发消息给 ' + activeAgent.name + '…'"
@@ -643,11 +643,11 @@ function select(id: string) {
           <button v-if="!searchedSessions || sessionCursor" type="button" class="secondary" :disabled="discovering || saving" @click="searchSessions">
             {{ discovering ? '正在查找…' : searchedSessions ? '加载更多 Codex Session' : '查找已有 Codex Session' }}
           </button>
-          <p v-if="searchedSessions && !foundSessions.length && !sessionCursor" class="form-hint">工作根目录内没有可显示的 Codex Session。</p>
+          <p v-if="searchedSessions && !foundSessions.length && !sessionCursor" class="form-hint">没有找到可显示的 Codex Session。</p>
           <ul v-if="foundSessions.length" class="session-choices" aria-label="已有 Codex Session">
             <li v-for="item in foundSessions" :key="item.threadId">
               <button type="button" class="secondary session-choice" :disabled="saving" @click="selectSession({ threadId: item.threadId })">
-                <span>{{ item.title }}</span><small :title="item.cwd">{{ item.cwd }}</small>
+                <span>{{ item.title }}</span><small :title="item.cwd">{{ item.canContinue === false ? '只读 · ' : '' }}{{ item.cwd }}</small>
               </button>
             </li>
           </ul>

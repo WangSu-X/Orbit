@@ -32,6 +32,9 @@ test('Session history pages by visible messages, shares an attached thread, and 
   const native = Array.from({ length: 12 }, (_, i) => nativeTurn(i + 1)).reverse();
   const thread = { id: 'external', name: 'Existing Codex session', cwd: root, updatedAt: 1_700_000_012 };
   const otherThread = { id: 'private', name: 'Outside the Host workspace', cwd: tmpdir() };
+  const missingThread = { id: 'moved', name: 'Historical working directory', cwd: join(root, 'missing') };
+  const allThreads = [thread, otherThread, missingThread];
+  const listRequests = [];
   const pageRequests = [];
   let lastLiveTurn;
   const sockets = new Set();
@@ -44,8 +47,11 @@ test('Session history pages by visible messages, shares an attached thread, and 
       const { id, params, method } = request;
       const reply = (result) => send({ id, result });
       if (method === 'initialize') reply({});
-      if (method === 'thread/list') reply({ data: [thread, otherThread], nextCursor: null });
-      if (method === 'thread/read') reply({ thread: params.threadId === thread.id ? thread : otherThread });
+      if (method === 'thread/list') {
+        listRequests.push(params);
+        reply({ data: allThreads, nextCursor: null });
+      }
+      if (method === 'thread/read') reply({ thread: allThreads.find((item) => item.id === params.threadId) });
       if (method === 'thread/resume') reply({ thread: { id: params.threadId } });
       if (method === 'thread/turns/list') {
         pageRequests.push(params.cursor);
@@ -135,6 +141,28 @@ test('Session history pages by visible messages, shares an attached thread, and 
     const anotherRun = store.begin(base.conversationId, fresh.id, message.clientMessageId, 'Same ID in a different Session');
     assert.ok(anotherRun && !anotherRun.duplicate && anotherRun.runId !== runId);
     store.finish(fresh.id, anotherRun.runId, 'completed', null);
+
+    const account = createOrbitRouter({ store, password, workspaceRoot: root, codexSessionScope: 'account', command: '', socket: socketPath });
+    try {
+      const authorized = account.router.createCaller({ password: '1234' });
+      const found = (await authorized.sessions.discover(base)).sessions;
+      assert.deepEqual(found.map(({ threadId, canContinue }) => [threadId, canContinue]), [
+        [thread.id, true], [otherThread.id, false], [missingThread.id, false],
+      ]);
+      assert.deepEqual(listRequests.at(-1).modelProviders, []);
+      assert.ok(listRequests.at(-1).sourceKinds.includes('cli'));
+      for (const threadId of [otherThread.id, missingThread.id]) {
+        const linked = await authorized.sessions.attach({ ...base, threadId });
+        assert.equal(linked.canContinue, false);
+        const outside = { ...base, sessionId: linked.id };
+        assert.equal((await authorized.chat.snapshot(outside)).messages.length, 10);
+        assert.equal((await authorized.sessions.list(base)).find(({ id }) => id === linked.id).canContinue, false);
+        await assert.rejects(authorized.chat.send({
+          ...outside, text: 'Do not run', clientMessageId: randomUUID(), continueImported: true,
+        }), { code: 'FORBIDDEN' });
+      }
+      await assert.rejects(authorized.agents.create({ ...agent, cwd: tmpdir() }), { code: 'BAD_REQUEST' });
+    } finally { await account.stop(); }
   } finally {
     await app.stop();
     store.close();

@@ -14,6 +14,10 @@ process.umask(0o077);
 const dataDir = resolve(process.env.ORBIT_DATA_DIR || join(homedir(), '.orbit'));
 const workspaceRoot = realpathSync(process.env.ORBIT_WORKSPACE_ROOT || process.cwd());
 if (!statSync(workspaceRoot).isDirectory()) throw new Error('ORBIT_WORKSPACE_ROOT 必须是目录。');
+const codexSessionScope = process.env.ORBIT_CODEX_SESSION_SCOPE || 'workspace';
+if (codexSessionScope !== 'workspace' && codexSessionScope !== 'account') {
+  throw new Error('ORBIT_CODEX_SESSION_SCOPE 必须是 workspace 或 account。');
+}
 const port = Number(process.env.ORBIT_PORT ?? 8787);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('ORBIT_PORT 超出有效范围。');
 
@@ -34,7 +38,7 @@ const store = new OrbitStore(join(dataDir, 'orbit.sqlite'));
 const initialPassword = process.env.ORBIT_PASSWORD || undefined;
 delete process.env.ORBIT_PASSWORD;
 const password = await HostPassword.open(store, initialPassword, remote);
-const app = createOrbitRouter({ store, password, workspaceRoot, command: process.env.ORBIT_CODEX || 'codex', socket: process.env.ORBIT_CODEX_SOCKET });
+const app = createOrbitRouter({ store, password, workspaceRoot, codexSessionScope, command: process.env.ORBIT_CODEX || 'codex', socket: process.env.ORBIT_CODEX_SOCKET });
 
 const allowedOrigins = new Set([
   'http://127.0.0.1:1420', 'http://localhost:1420', 'http://[::1]:1420',

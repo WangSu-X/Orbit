@@ -7,6 +7,7 @@ import superjson from 'superjson';
 import { z } from 'zod';
 import { CodexServer } from './codex.js';
 import type { HostPassword } from './password.js';
+import type { Session } from './protocol.js';
 import { codexSession, SessionHistory } from './session-history.js';
 import type { OrbitStore } from './store.js';
 
@@ -14,6 +15,7 @@ interface Options {
   store: OrbitStore;
   password: HostPassword;
   workspaceRoot: string;
+  codexSessionScope?: 'workspace' | 'account';
   command: string;
   socket?: string;
 }
@@ -35,7 +37,7 @@ const agentSettings = z.object({
   backend: z.literal('codex').default('codex'),
 });
 
-export function createOrbitRouter({ store, password, workspaceRoot, command, socket }: Options) {
+export function createOrbitRouter({ store, password, workspaceRoot, codexSessionScope = 'workspace', command, socket }: Options) {
   const codex = new CodexServer({ cwd: workspaceRoot, command, socket });
   const history = new SessionHistory(store, codex);
   const workers = new Map<string, { worker: ReturnType<CodexServer['turn']>; done: Promise<void> }>();
@@ -48,15 +50,19 @@ export function createOrbitRouter({ store, password, workspaceRoot, command, soc
     return next({ ctx: { access } });
   });
 
-  function checkedWorkspace(path: string) {
+  function resolveWorkspace(path: string) {
     try {
       const cwd = realpathSync(resolve(workspaceRoot, path || '.'));
       const subpath = relative(workspaceRoot, cwd);
-      if (subpath === '..' || subpath.startsWith('..' + sep) || isAbsolute(subpath) || !statSync(cwd).isDirectory()) throw new Error();
+      if (subpath === '..' || subpath.startsWith('..' + sep) || isAbsolute(subpath) || !statSync(cwd).isDirectory()) return;
       return cwd;
-    } catch {
-      throw new TRPCError({ code: 'BAD_REQUEST', message: '请选择 Host 工作根目录下已存在的目录。' });
-    }
+    } catch { return undefined; }
+  }
+
+  function checkedWorkspace(path: string) {
+    const cwd = resolveWorkspace(path);
+    if (cwd) return cwd;
+    throw new TRPCError({ code: 'BAD_REQUEST', message: '请选择 Host 工作根目录下已存在的目录。' });
   }
 
   function agentFor(id: string) {
@@ -73,9 +79,14 @@ export function createOrbitRouter({ store, password, workspaceRoot, command, soc
 
   function discoverable(thread: unknown) {
     const session = codexSession(thread);
-    if (!session) return;
-    try { return { ...session, cwd: checkedWorkspace(session.cwd) }; }
-    catch { return undefined; }
+    if (!session || !isAbsolute(session.cwd)) return;
+    const cwd = resolveWorkspace(session.cwd);
+    if (!cwd && codexSessionScope !== 'account') return;
+    return { ...session, cwd: cwd ?? session.cwd, canContinue: Boolean(cwd) };
+  }
+
+  function sessionCapabilities(session: Session): Session {
+    return session.cwd === null ? session : { ...session, canContinue: Boolean(resolveWorkspace(session.cwd)) };
   }
 
   const router = t.router({
@@ -107,11 +118,14 @@ export function createOrbitRouter({ store, password, workspaceRoot, command, soc
     sessions: t.router({
       list: authorized.input(conversation).query(({ input }) => {
         agentFor(input.conversationId);
-        return store.sessions(input.conversationId);
+        return store.sessions(input.conversationId).map(sessionCapabilities);
       }),
       discover: authorized.input(conversation.extend({ cursor: z.string().max(2048).optional() })).query(async ({ input }) => {
         agentFor(input.conversationId);
-        const result = await codex.query('thread/list', { cursor: input.cursor, limit: 30, sortKey: 'updated_at', sortDirection: 'desc' });
+        const result = await codex.query('thread/list', {
+          cursor: input.cursor, limit: 30, sortKey: 'updated_at', sortDirection: 'desc',
+          ...(codexSessionScope === 'account' ? { modelProviders: [], sourceKinds: ['cli', 'vscode', 'exec', 'appServer'] } : {}),
+        });
         return {
           sessions: (Array.isArray(result.data) ? result.data : []).flatMap((thread) => {
             const session = discoverable(thread);
@@ -129,9 +143,9 @@ export function createOrbitRouter({ store, password, workspaceRoot, command, soc
         const result = await codex.query('thread/read', { threadId: input.threadId, includeTurns: false });
         const thread = discoverable(result.thread);
         if (!thread || thread.threadId !== input.threadId) {
-          throw new TRPCError({ code: 'NOT_FOUND', message: '找不到工作根目录内的 Codex Session。' });
+          throw new TRPCError({ code: 'NOT_FOUND', message: '找不到此 Host 可访问的 Codex Session。' });
         }
-        return store.attachSession(input.conversationId, thread);
+        return sessionCapabilities(store.attachSession(input.conversationId, thread));
       }),
     }),
     chat: t.router({
@@ -146,7 +160,13 @@ export function createOrbitRouter({ store, password, workspaceRoot, command, soc
         const session = sessionFor(input);
         const duplicate = store.existingRun(agent.conversationId, session.id, input.clientMessageId);
         if (duplicate) return { runId: duplicate };
-        const cwd = checkedWorkspace(session.cwd ?? agent.cwd);
+        const cwd = resolveWorkspace(session.cwd ?? agent.cwd);
+        if (!cwd) {
+          if (session.attached || session.source === 'codex') {
+            throw new TRPCError({ code: 'FORBIDDEN', message: '该 Codex Session 的工作目录不在 Host 工作根目录内，只能查看历史。' });
+          }
+          throw new TRPCError({ code: 'BAD_REQUEST', message: '请选择 Host 工作根目录下已存在的目录。' });
+        }
         if (session.attached || session.source === 'codex') {
           if (!input.continueImported) throw new TRPCError({ code: 'PRECONDITION_FAILED', message: '请先选择继续对话。' });
         }

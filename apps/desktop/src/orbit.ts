@@ -56,7 +56,8 @@ export function useOrbit() {
   const activeChatKey = computed(() => activeServer.value && conversationId.value && sessionId.value
     ? `${activeServer.value.id}:${conversationId.value}:${sessionId.value}` : '');
   const continued = shallowReactive(new Set<string>());
-  const watchOnly = computed(() => Boolean((activeSession.value?.attached || activeSession.value?.source === 'codex') && !continued.has(activeChatKey.value)));
+  const watchOnly = computed(() => activeSession.value?.canContinue === false
+    || Boolean((activeSession.value?.attached || activeSession.value?.source === 'codex') && !continued.has(activeChatKey.value)));
   const historyLoading = ref(false);
   const sessionOnline = ref(false);
   const cache = new Map<string, Timeline>();
@@ -531,7 +532,9 @@ export function useOrbit() {
     authorize, importFrom, changePassword, disconnect: releaseTransport, select, send, cancel,
     sessions, activeSession, activeChatKey, historyLoading, externalRunning, watchOnly,
     switchSession, discoverSessions, addSession, loadOlder,
-    continueSession: () => continued.add(activeChatKey.value),
+    continueSession: () => {
+      if (activeSession.value?.canContinue !== false) continued.add(activeChatKey.value);
+    },
     watchSession: () => continued.delete(activeChatKey.value),
   };
 }
