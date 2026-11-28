@@ -3,7 +3,7 @@ import { Check, Upload } from 'lucide-vue-next';
 import { ref } from 'vue';
 
 import AgentAvatar from './AgentAvatar.vue';
-import { avatarGroups } from './avatars';
+import { avatarGroups } from '../assets/avatars';
 
 const props = defineProps<{ avatar: string }>();
 const emit = defineEmits<{ save: [avatar: string]; cancel: [] }>();

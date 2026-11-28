@@ -11,7 +11,7 @@
     "build": "tsc",
     "check": "tsc --noEmit",
     "start": "node dist/index.js",
-    "test": "tsc && node --test \"Test/**/*.test.mjs\""
+    "test": "tsc && node --test \"test/**/*.test.mjs\""
   },
   "dependencies": {
     "@trpc/server": "11.31.6",

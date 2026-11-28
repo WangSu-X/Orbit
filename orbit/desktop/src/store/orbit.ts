@@ -1,30 +1,15 @@
+import { computed, onUnmounted, reactive, ref, shallowReactive, watch } from 'vue';
+
 import { passwordChangedCloseCode } from '@orbit/host/protocol';
 import type { Agent, RunState, Session, Timeline, TimelineEvent } from '@orbit/host/protocol';
-import type { AppRouter } from '@orbit/host/router';
-import { createTRPCClient, createWSClient, wsLink } from '@trpc/client';
-import superjson from 'superjson';
-import { computed, onUnmounted, reactive, ref, shallowReactive, watch } from 'vue';
-import { agentSettings, loadCatalog, normalizeServerAddress, saveCatalog, signature } from './catalog';
+
+import { normalizeServerAddress } from '../api/address';
+import { rpcLink } from '../api/orbit';
+import { messageFor } from '../utils/errors';
+import { agentSettings, loadCatalog, saveCatalog, signature } from './catalog';
 import type { AgentInput, LocalAgent, ServerInput, ServerProfile } from './catalog';
 
 const blankTimeline = (): Timeline => ({ messages: [], runs: [], tools: [], lastSeq: 0, before: null });
-
-function rpcLink(address: string, password: string, callback: { open: () => void; close: (cause?: { code?: number }) => void }) {
-  const ws = createWSClient({
-    url: address,
-    connectionParams: { password },
-    onOpen: callback.open,
-    onClose: callback.close,
-    onError: () => callback.close(),
-    retryDelayMs: (count) => Math.min(500 * 2 ** count, 4500),
-  });
-  const rpc = createTRPCClient<AppRouter>({ links: [wsLink({ client: ws, transformer: superjson })] });
-  return { ws, rpc };
-}
-
-export function messageFor(error: unknown) {
-  return error instanceof Error ? error.message : typeof error === 'string' ? error : '操作失败，请重试。';
-}
 
 type Link = ReturnType<typeof rpcLink> & {
   password: string;
@@ -80,6 +65,10 @@ export function useOrbit(accountId: string) {
   let selectionGeneration = 0;
   let sessionGeneration = 0;
   let subscription: { unsubscribe: () => void } | undefined;
+
+  function computeName(id: string | null) {
+    return servers.value.find((item) => item.id === id)?.name ?? '';
+  }
 
   function computeStatus(id: string): Status {
     return statuses.get(id) ?? 'offline';
@@ -651,7 +640,8 @@ export function useOrbit(accountId: string) {
 
   return {
     servers, agents, activeAgent, activeServer, agentStatus, ready, error, timeline, currentRun, loading, sending,
-    pending, workspaceRoots, passwordMinimums, computeErrors, computeStatus, agentRunState, saveAgent, removeAgent, saveServer, removeServer,
+    pending, workspaceRoots, passwordMinimums, computeErrors, computeName, computeStatus, agentRunState,
+    saveAgent, removeAgent, saveServer, removeServer,
     authorize, importFrom, changePassword, disconnect: releaseTransport, select, send, cancel,
     sessions, activeSession, activeChatKey, historyLoading, externalRunning, watchOnly,
     switchSession, discoverSessions, addSession, loadOlder,
@@ -661,3 +651,5 @@ export function useOrbit(accountId: string) {
     watchSession: () => continued.delete(activeChatKey.value),
   };
 }
+
+export type OrbitStore = ReturnType<typeof useOrbit>;

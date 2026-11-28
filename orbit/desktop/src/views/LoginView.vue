@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { Orbit } from 'lucide-vue-next';
 import { ref } from 'vue';
-import App from './App.vue';
-import { activeAccount, hasAccounts, registerAccount, signIn, signOut } from './accounts';
-import { messageFor } from './orbit';
 
-const account = ref(activeAccount());
+import { hasAccounts, registerAccount, signIn } from '../store/accounts';
+import type { Account } from '../store/accounts';
+import { messageFor } from '../utils/errors';
+
+const props = defineProps<{ initialUsername: string }>();
+const emit = defineEmits<{ authenticated: [account: Account] }>();
 const registering = ref(!hasAccounts());
-const username = ref('');
+const username = ref(props.initialUsername);
 const password = ref('');
 const confirmation = ref('');
 const error = ref('');
@@ -29,24 +31,17 @@ async function submit() {
   }
   busy.value = true;
   try {
-    account.value = await (registering.value ? registerAccount : signIn)(username.value, password.value);
+    const account = await (registering.value ? registerAccount : signIn)(username.value, password.value);
     password.value = '';
     confirmation.value = '';
+    emit('authenticated', account);
   } catch (cause) { error.value = messageFor(cause); }
   finally { busy.value = false; }
-}
-
-function logout() {
-  username.value = account.value?.username ?? '';
-  signOut();
-  account.value = null;
-  changeMode(false);
 }
 </script>
 
 <template>
-  <App v-if="account" :key="account.id" :account-id="account.id" :username="account.username" @sign-out="logout" />
-  <main v-else class="account-screen">
+  <main class="account-screen">
     <section class="account-card" aria-labelledby="account-title">
       <div class="brand">
         <span class="brand-mark"><Orbit :size="19" :stroke-width="1.8" /></span>

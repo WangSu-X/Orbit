@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { avatarSource, isPresetAvatar } from './avatars';
+import { avatarSource, isPresetAvatar } from '../assets/avatars';
 
 defineProps<{ avatar: string }>();
 </script>

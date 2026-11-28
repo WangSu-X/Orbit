@@ -8,11 +8,11 @@ importers:
 
   .: {}
 
-  Orbit/Desktop:
+  orbit/desktop:
     dependencies:
       '@orbit/host':
         specifier: workspace:*
-        version: link:../Server
+        version: link:../server
       '@tauri-apps/api':
         specifier: ^2
         version: 2.12.5
@@ -48,7 +48,7 @@ importers:
         specifier: ^3.0.0
         version: 3.3.14(typescript@5.9.3)
 
-  Orbit/Server:
+  orbit/server:
     dependencies:
       '@trpc/server':
         specifier: 11.31.6

@@ -11,16 +11,32 @@ Vue 3 桌面界面 ── tRPC WebSocket ── Orbit Host
 ## 仓库结构
 
 ```text
-Orbit/
-├── Orbit/
-│   ├── Server/   # Compute 上运行的 Orbit Host
-│   ├── Desktop/  # Vue + Tauri 桌面端
-│   └── Mobile/   # 移动端预留
-├── Docs/
+.
+├── orbit/
+│   ├── server/   # Compute 上运行的 Orbit Host
+│   ├── desktop/  # Vue + Tauri 桌面端
+│   └── mobile/   # 移动端预留
+├── docs/
 └── scripts/
 ```
 
-各子项目的测试放在自己的 `Test/` 目录中。技术探测记录见 [TECHNICAL-SPIKE.md](Docs/TECHNICAL-SPIKE.md)。
+各子项目的测试放在自己的 `test/` 目录中。技术探测记录见 [TECHNICAL-SPIKE.md](docs/TECHNICAL-SPIKE.md)。
+
+桌面端 Vue 源码位于 `orbit/desktop/src/`。
+
+```text
+src/
+├── App.vue       # 登录态与应用入口
+├── main.ts       # Vue 启动入口
+├── api/          # Compute 地址规则与 Host RPC 客户端
+├── assets/       # 像素头像等静态资源
+├── components/   # 工作区布局、弹窗和可复用组件
+├── router/       # 桌面页面导航
+├── store/        # 账户、配置目录及会话状态
+├── styles/       # 全局样式
+├── utils/        # 共用辅助函数
+└── views/        # 登录、聊天、Agents、Compute 和账户设置
+```
 
 ## 启动远端 Host
 
@@ -60,7 +76,7 @@ pnpm host
 
 Ubuntu 18.04 的 glibc 2.27 无法运行官方 Node 24。可以在较新的 Linux 容器里运行 Host，并让宿主机运行 Codex。下面的示例使用一个已有的 Ubuntu 22.04 镜像。`ORBIT_IMAGE` 可以换成其他兼容镜像，镜像需要 `sh` 和安装 SQLite 原生依赖所需的环境。
 
-在本机运行 `pnpm --filter @orbit/host build`，把 `Orbit/Server/dist/` 和 `Orbit/Server/package.json` 复制到远端 `$DEPLOY/host/`，把 `scripts/codex-socket.py` 复制到 `$DEPLOY/`。将经过校验的官方 Linux x64 Node 24 发行包解压到 `$DEPLOY/node-v24.22.3-linux-x64/`，将完整 Codex 包解压到可访问的位置。保留与 Codex 二进制同包的运行组件。
+在本机运行 `pnpm --filter @orbit/host build`，把 `orbit/server/dist/` 和 `orbit/server/package.json` 复制到远端 `$DEPLOY/host/`，把 `scripts/codex-socket.py` 复制到 `$DEPLOY/`。将经过校验的官方 Linux x64 Node 24 发行包解压到 `$DEPLOY/node-v24.22.3-linux-x64/`，将完整 Codex 包解压到可访问的位置。保留与 Codex 二进制同包的运行组件。
 
 在远端的两个终端运行以下命令，替换绝对路径。部署目录应是当前用户拥有的私有目录。
 
@@ -115,7 +131,7 @@ pnpm desktop
 pnpm --filter @orbit/desktop tauri build --bundles app
 ```
 
-构建的应用位于 `Orbit/Desktop/src-tauri/target/release/bundle/macos/Orbit.app`。Windows 和 Linux 桌面使用相应系统的 Tauri 构建工具。此版本在 macOS 构建与验收，Android 和群聊留待后续。
+构建的应用位于 `orbit/desktop/src-tauri/target/release/bundle/macos/Orbit.app`。Windows 和 Linux 桌面使用相应系统的 Tauri 构建工具。此版本在 macOS 构建与验收，Android 和群聊留待后续。
 
 ## 验证
 
