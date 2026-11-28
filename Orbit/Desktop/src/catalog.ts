@@ -23,7 +23,10 @@ export interface AgentSettings {
   mode: AgentMode;
 }
 
-export interface AgentInput extends AgentSettings { serverId: string | null }
+export interface AgentInput extends AgentSettings {
+  serverId: string | null;
+  avatar?: string;
+}
 
 export interface PrivateChat {
   conversationId: string;

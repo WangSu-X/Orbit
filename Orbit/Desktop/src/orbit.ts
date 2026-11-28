@@ -1,5 +1,5 @@
 import { passwordChangedCloseCode } from '@orbit/host/protocol';
-import type { Agent, Session, Timeline, TimelineEvent } from '@orbit/host/protocol';
+import type { Agent, RunState, Session, Timeline, TimelineEvent } from '@orbit/host/protocol';
 import type { AppRouter } from '@orbit/host/router';
 import { createTRPCClient, createWSClient, wsLink } from '@trpc/client';
 import superjson from 'superjson';
@@ -66,6 +66,8 @@ export function useOrbit(accountId: string) {
     conversationId: string; sessionId: string; clientMessageId: string; text: string; continueImported: boolean;
   }>());
   const requestsInFlight = shallowReactive(new Set<string>());
+  const runProgress = shallowReactive(new Map<string, { state: RunState; startedAt: number }>());
+  const runSubscriptions = new Map<string, { unsubscribe: () => void }>();
   const sending = computed(() => requestsInFlight.has(activeChatKey.value));
   const pending = computed(() => unacknowledged.get(activeChatKey.value));
   const agentStatus = computed(() => activeServer.value ? computeStatus(activeServer.value.id) : 'offline');
@@ -81,6 +83,42 @@ export function useOrbit(accountId: string) {
 
   function computeStatus(id: string): Status {
     return statuses.get(id) ?? 'offline';
+  }
+
+  function agentRunState(agent: LocalAgent): RunState | undefined {
+    if (!agent.serverId) return;
+    const chat = agent.chats[agent.serverId];
+    if (!chat) return;
+    const prefix = `${agent.serverId}:${chat.conversationId}:`;
+    if ([...requestsInFlight].some((key) => key.startsWith(prefix))) return 'running';
+    let latest: { state: RunState; startedAt: number } | undefined;
+    for (const [key, progress] of runProgress) {
+      if (!key.startsWith(prefix)) continue;
+      if (progress.state === 'running') return 'running';
+      if (!latest || progress.startedAt >= latest.startedAt) latest = progress;
+    }
+    if (activeAgent.value?.id === agent.id && sessionOnline.value && (currentRun.value || externalRunning.value)) return 'running';
+    return latest?.state;
+  }
+
+  function monitorRun(link: Link, request: { conversationId: string; sessionId: string }, key: string, runId: string, lastSeq: number, startedAt: number) {
+    runSubscriptions.get(key)?.unsubscribe();
+    runProgress.set(key, { state: 'running', startedAt });
+    const monitor = link.rpc.chat.events.subscribe({ ...request, lastEventId: String(lastSeq) }, {
+      onData({ data: { data } }) {
+        if (data.type !== 'run' || data.run.id !== runId || data.run.state === 'running') return;
+        if (runSubscriptions.get(key) !== monitor) return;
+        runProgress.set(key, { state: data.run.state, startedAt });
+        runSubscriptions.delete(key);
+        monitor.unsubscribe();
+      },
+      onError() {
+        if (runSubscriptions.get(key) !== monitor) return;
+        runSubscriptions.delete(key);
+        runProgress.delete(key);
+      },
+    });
+    runSubscriptions.set(key, monitor);
   }
 
   function apply({ seq, data }: TimelineEvent) {
@@ -125,6 +163,12 @@ export function useOrbit(accountId: string) {
 
   function releaseTransport(id: string, message?: string) {
     const link = links.get(id);
+    for (const [key, monitor] of runSubscriptions) {
+      if (!key.startsWith(id + ':')) continue;
+      runSubscriptions.delete(key);
+      runProgress.delete(key);
+      monitor.unsubscribe();
+    }
     links.delete(id);
     statuses.delete(id);
     if (message) computeErrors.set(id, message);
@@ -457,6 +501,11 @@ export function useOrbit(accountId: string) {
       throw cause;
     }
     catalog.agents = catalog.agents.filter((item) => item.id !== id);
+    for (const [serverId, { conversationId }] of Object.entries(agent.chats)) {
+      for (const key of runProgress.keys()) {
+        if (key.startsWith(`${serverId}:${conversationId}:`)) runProgress.delete(key);
+      }
+    }
     if (catalog.selectedId === id) await select(catalog.agents[0]?.id ?? null);
   }
 
@@ -564,17 +613,24 @@ export function useOrbit(accountId: string) {
     const server = activeServer.value;
     const link = server && links.get(server.id);
     const key = activeChatKey.value;
-    if (!id || !selected || !ready.value || !link || sending.value || watchOnly.value || externalRunning.value) return false;
+    if (!id || !selected || !server || !ready.value || !link || sending.value || watchOnly.value || externalRunning.value) return false;
     const request = pending.value ?? {
       conversationId: id, sessionId: selected, clientMessageId: crypto.randomUUID(), text,
       continueImported: continued.has(key),
     };
     if (!request.text.trim()) return false;
+    const lastSeq = timeline.value.lastSeq;
+    const startedAt = Date.now();
     unacknowledged.set(key, request);
     requestsInFlight.add(key);
     error.value = '';
     try {
-      await link.rpc.chat.send.mutate(request, { signal: AbortSignal.timeout(10_000) });
+      const { runId } = await link.rpc.chat.send.mutate(request, { signal: AbortSignal.timeout(10_000) });
+      if (links.get(server.id) === link) {
+        const run = cache.get(key)?.runs.find((item) => item.id === runId);
+        if (run && run.state !== 'running') runProgress.set(key, { state: run.state, startedAt });
+        else monitorRun(link, { conversationId: id, sessionId: selected }, key, runId, lastSeq, startedAt);
+      }
       unacknowledged.delete(key);
       return true;
     } catch (cause) {
@@ -595,7 +651,7 @@ export function useOrbit(accountId: string) {
 
   return {
     servers, agents, activeAgent, activeServer, agentStatus, ready, error, timeline, currentRun, loading, sending,
-    pending, workspaceRoots, passwordMinimums, computeErrors, computeStatus, saveAgent, removeAgent, saveServer, removeServer,
+    pending, workspaceRoots, passwordMinimums, computeErrors, computeStatus, agentRunState, saveAgent, removeAgent, saveServer, removeServer,
     authorize, importFrom, changePassword, disconnect: releaseTransport, select, send, cancel,
     sessions, activeSession, activeChatKey, historyLoading, externalRunning, watchOnly,
     switchSession, discoverSessions, addSession, loadOlder,

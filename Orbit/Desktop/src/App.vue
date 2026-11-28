@@ -1,15 +1,18 @@
 <script setup lang="ts">
 import {
   ArrowDown, ArrowRight, ArrowUp, Bot, Check, ChevronLeft, ChevronRight, CircleAlert, Clock,
-  Download, LogOut, MessageSquare, Monitor, Orbit, PanelLeftClose, PanelLeftOpen,
+  Download, LoaderCircle, LogOut, MessageSquare, Monitor, Orbit, PanelLeftClose, PanelLeftOpen,
   Plus, Search, Settings, Settings2, Square, X,
 } from 'lucide-vue-next';
 import { computed, nextTick, reactive, ref, watch } from 'vue';
 
 import type { CodexSession } from '@orbit/host/protocol';
 
+import AgentAvatar from './AgentAvatar.vue';
+import AvatarPicker from './AvatarPicker.vue';
 import MarkdownMessage from './MarkdownMessage.vue';
 import RunTools from './RunTools.vue';
+import { agentAvatar, randomAvatar } from './avatars';
 import { emptyAgent, emptyServer, normalizeServerAddress, serverAddress } from './catalog';
 import type { ServerProfile } from './catalog';
 import { messageFor, useOrbit } from './orbit';
@@ -19,11 +22,11 @@ const emit = defineEmits<{ signOut: [] }>();
 const orbit = useOrbit(props.accountId);
 const {
   servers, agents, activeAgent, activeServer, agentStatus, ready, error, timeline, currentRun,
-  loading, sending, pending, workspaceRoots, computeStatus, computeErrors, passwordMinimums,
+  loading, sending, pending, workspaceRoots, computeStatus, computeErrors, passwordMinimums, agentRunState,
   sessions, activeSession, activeChatKey, historyLoading, externalRunning, watchOnly,
 } = orbit;
 type Page = 'chats' | 'agents' | 'compute' | 'settings';
-type Panel = 'agent' | 'remove-agent' | 'server' | 'remove-server' | 'access' | 'password' | 'sessions';
+type Panel = 'agent' | 'avatar' | 'remove-agent' | 'server' | 'remove-server' | 'access' | 'password' | 'sessions';
 type AccessMode = 'chat' | 'connect' | 'import';
 const pages = [
   { id: 'chats', label: '对话', icon: MessageSquare },
@@ -48,6 +51,8 @@ const panel = ref<Panel>('agent');
 const dialogError = ref('');
 const saving = ref(false);
 const agent = reactive({ ...emptyAgent });
+const avatarTargetId = ref<string>();
+const pickerAvatar = ref('');
 const server = reactive({ ...emptyServer });
 const agentId = ref<string>();
 const agentHasAdvanced = ref(false);
@@ -91,6 +96,13 @@ const switchingServer = computed(() => Boolean(agentId.value && previouslyConfig
 const connecting = computed(() => loading.value || agentStatus.value === 'connecting' || agentStatus.value === 'reconnecting');
 const isRunning = computed(() => Boolean(currentRun.value) || externalRunning.value);
 const sessionStatus = computed(() => isRunning.value ? '执行中' : loading.value ? '正在加载' : '当前 Session');
+const runStatuses = {
+  running: { label: '运行中', icon: LoaderCircle },
+  completed: { label: '已完成', icon: Check },
+  failed: { label: '运行失败', icon: CircleAlert },
+  interrupted: { label: '已停止', icon: Square },
+};
+const sidebarAgents = computed(() => agents.value.map((item) => ({ item, state: agentRunState(item) })));
 const turns = computed(() => {
   const data = new Map(timeline.value.runs.map((run) => [run.id, { ...run, messages: [] as typeof timeline.value.messages, tools: [] as typeof timeline.value.tools }]));
   for (const message of timeline.value.messages) data.get(message.runId)?.messages.push(message);
@@ -116,6 +128,7 @@ const firstMessagesOfDay = computed(() => {
 });
 const title = computed(() => {
   if (panel.value === 'agent') return agentId.value ? 'Agent 设置' : '新建 Agent';
+  if (panel.value === 'avatar') return '更换头像';
   if (panel.value === 'remove-agent') return '删除 Agent';
   if (panel.value === 'server') return serverId.value ? '编辑 Compute' : '添加 Compute';
   if (panel.value === 'remove-server') return '删除 Compute';
@@ -227,9 +240,32 @@ function editAgent(id?: string) {
   previouslyConfiguredServer.value = item?.serverId ?? null;
   Object.assign(agent, item ? {
     name: item.name, backend: item.backend, serverId: item.serverId, cwd: item.cwd,
-    instructions: item.instructions, mode: item.mode,
-  } : emptyAgent);
+    instructions: item.instructions, mode: item.mode, avatar: agentAvatar(item),
+  } : { ...emptyAgent, avatar: randomAvatar(agents.value.map(agentAvatar)) });
   openPanel('agent');
+}
+
+function editAvatar(id?: string) {
+  const item = id ? agents.value.find((candidate) => candidate.id === id) : undefined;
+  avatarTargetId.value = item?.id;
+  pickerAvatar.value = item ? agentAvatar(item) : (agent.avatar || randomAvatar([]));
+  openPanel('avatar');
+}
+
+function finishAvatar(avatar?: string) {
+  if (avatarTargetId.value) {
+    const item = agents.value.find(({ id }) => id === avatarTargetId.value);
+    if (item && avatar) item.avatar = avatar;
+    closeDialog();
+  } else {
+    if (avatar) agent.avatar = avatar;
+    openPanel('agent');
+  }
+}
+
+function dismissDialog() {
+  if (panel.value === 'avatar') finishAvatar();
+  else closeDialog();
 }
 
 function newAgent() {
@@ -461,12 +497,16 @@ function select(id: string) {
           <button type="button" class="icon-button" aria-label="新建 Agent" title="新建 Agent" @click="newAgent"><Plus :size="14" /></button>
         </div>
         <nav v-if="agents.length" class="agent-list" aria-label="会话列表">
-          <button v-for="item in agents" :key="item.id" type="button" class="agent" :class="{ selected: activeAgent?.id === item.id }"
+          <button v-for="{ item, state } in sidebarAgents" :key="item.id" type="button" class="agent" :class="{ selected: activeAgent?.id === item.id }"
             :aria-current="activeAgent?.id === item.id ? 'true' : undefined" @click="select(item.id)">
-            <span class="agent-avatar"><Bot :size="17" :stroke-width="1.8" /></span>
+            <span class="agent-avatar"><AgentAvatar :avatar="agentAvatar(item)" /></span>
             <span class="agent-copy">
               <strong>{{ item.name }}</strong>
               <small>{{ computeName(item.serverId) || '待配置 Compute' }}</small>
+            </span>
+            <span v-if="state" class="agent-run-status" :class="state" role="status" :title="runStatuses[state].label">
+              <component :is="runStatuses[state].icon" :size="15" aria-hidden="true" />
+              <span class="sr-only">{{ runStatuses[state].label }}</span>
             </span>
           </button>
         </nav>
@@ -477,8 +517,12 @@ function select(id: string) {
     <main v-if="page === 'chats'" class="workspace">
       <header class="workspace-header chat-header" :aria-label="activeAgent ? activeAgent.name + ' 的私聊' : '对话'">
         <template v-if="activeAgent">
-          <h1 class="header-avatar" :title="activeAgent.name">
-            <Bot :size="17" aria-hidden="true" /><span class="sr-only">{{ activeAgent.name }}</span>
+          <h1 class="header-avatar">
+            <span class="sr-only">{{ activeAgent.name }}</span>
+            <button type="button" class="avatar-edit-button" :aria-label="'更换 ' + activeAgent.name + ' 的头像'"
+              title="更换头像" @click="editAvatar(activeAgent.id)">
+              <AgentAvatar :avatar="agentAvatar(activeAgent)" />
+            </button>
           </h1>
           <button type="button" class="icon-button conversation-trigger" aria-label="对话设置" title="对话设置"
             aria-haspopup="dialog" :aria-expanded="isConversationSettingsOpen" popovertarget="conversation-settings">
@@ -555,7 +599,7 @@ function select(id: string) {
                   <div v-if="firstMessagesOfDay.has(message.id)" class="message-date">{{ firstMessagesOfDay.get(message.id) }}</div>
                   <div class="chat-message" :data-message-id="message.id">
                     <span v-if="message.role === 'user'" class="person-avatar" aria-hidden="true">{{ accountInitial }}</span>
-                    <span v-else class="agent-avatar" aria-hidden="true"><Bot :size="18" :stroke-width="1.8" /></span>
+                    <span v-else class="agent-avatar" aria-hidden="true"><AgentAvatar :avatar="agentAvatar(activeAgent)" /></span>
                     <div class="message-content">
                       <div class="sender"><strong>{{ message.role === 'user' ? username : activeAgent.name }}</strong>
                         <time :datetime="message.createdAt">{{ timeFormat.format(new Date(message.createdAt)) }}</time></div>
@@ -651,7 +695,8 @@ function select(id: string) {
           <ul v-else class="directory-list" aria-label="全部 Agents">
             <li v-for="item in visibleAgents" :key="item.id" class="directory-card">
               <div class="directory-card-head">
-                <span class="directory-icon"><Bot :size="23" :stroke-width="1.7" /></span>
+                <button type="button" class="directory-icon avatar-edit-button" :aria-label="'更换 ' + item.name + ' 的头像'"
+                  title="更换头像" @click="editAvatar(item.id)"><AgentAvatar :avatar="agentAvatar(item)" /></button>
                 <div class="directory-identity">
                   <h2 :title="item.name">{{ item.name }}</h2>
                   <span class="directory-meta">Codex CLI</span>
@@ -706,14 +751,21 @@ function select(id: string) {
       </div>
     </main>
 
-    <dialog ref="dialog" :class="{ 'agent-dialog': panel === 'agent' }" aria-labelledby="dialog-title" @cancel.prevent="closeDialog">
+    <dialog ref="dialog" :class="{ 'agent-dialog': panel === 'agent', 'avatar-dialog': panel === 'avatar' }"
+      aria-labelledby="dialog-title" @cancel.prevent="dismissDialog">
       <div class="dialog-header">
-        <div class="dialog-icon"><component :is="panel === 'agent' || panel === 'remove-agent' ? Bot : Monitor" :size="23" /></div>
+        <div v-if="panel !== 'avatar'" class="dialog-icon"><component :is="panel === 'agent' || panel === 'remove-agent' ? Bot : Monitor" :size="23" /></div>
         <div><h2 id="dialog-title">{{ title }}</h2></div>
-        <button type="button" class="icon-button" aria-label="关闭" :disabled="saving" @click="closeDialog"><X :size="19" /></button>
+        <button type="button" class="icon-button" aria-label="关闭" :disabled="saving" @click="dismissDialog"><X :size="19" /></button>
       </div>
 
-      <form v-if="panel === 'agent'" class="form" @submit.prevent="saveAgent">
+      <AvatarPicker v-if="panel === 'avatar'" :avatar="pickerAvatar" @save="finishAvatar" @cancel="finishAvatar()" />
+
+      <form v-else-if="panel === 'agent'" class="form" @submit.prevent="saveAgent">
+        <div class="avatar-field">
+          <span v-if="agent.avatar" class="agent-avatar"><AgentAvatar :avatar="agent.avatar" /></span>
+          <button type="button" class="secondary compact" @click="editAvatar()">更换头像</button>
+        </div>
         <div class="server-picker">
           <label><span id="agent-compute-label">Compute</span><select v-model="agent.serverId" aria-labelledby="agent-compute-label" @change="agent.cwd = ''">
             <option :value="null">稍后选择</option>
