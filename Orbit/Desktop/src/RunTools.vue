@@ -3,7 +3,7 @@ import { Check, CircleAlert, Clock, Terminal } from 'lucide-vue-next';
 
 import type { Tool } from '@orbit/host/protocol';
 
-defineProps<{ tools: Tool[]; compute?: string; plain?: boolean }>();
+defineProps<{ tools: Tool[]; compute?: string }>();
 
 const statuses = {
   running: { label: '执行中', icon: Clock },
@@ -13,8 +13,8 @@ const statuses = {
 </script>
 
 <template>
-  <div class="run-tools" :class="{ 'run-tools--plain': plain }">
-    <div v-if="!plain" class="run-tools-heading">
+  <div class="run-tools">
+    <div class="run-tools-heading">
       <Terminal :size="15" /><strong>远端命令</strong><span v-if="compute">{{ compute }}</span>
     </div>
     <ul>

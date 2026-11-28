@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import {
   ArrowDown, ArrowRight, ArrowUp, Bot, Check, ChevronLeft, ChevronRight, CircleAlert, Clock,
-  Download, LogOut, MessageSquare, Monitor, Orbit, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen,
-  Plus, Search, Settings, Settings2, Square, Terminal, X,
+  Download, LogOut, MessageSquare, Monitor, Orbit, PanelLeftClose, PanelLeftOpen,
+  Plus, Search, Settings, Settings2, Square, X,
 } from 'lucide-vue-next';
-import { computed, nextTick, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, reactive, ref, watch } from 'vue';
 
 import type { CodexSession } from '@orbit/host/protocol';
 
@@ -68,14 +68,6 @@ const isSidebarExpanded = ref(true);
 const conversationSettings = ref<HTMLElement>();
 const isConversationSettingsOpen = ref(false);
 const isSwitchingSession = ref(false);
-const detailsPreference = reactive(new Map<string, boolean>());
-const wideWindow = window.matchMedia('(min-width: 901px)');
-const isWideWindow = ref(wideWindow.matches);
-function updateWindowWidth(event: MediaQueryListEvent) {
-  isWideWindow.value = event.matches;
-}
-wideWindow.addEventListener('change', updateWindowWidth);
-onUnmounted(() => wideWindow.removeEventListener('change', updateWindowWidth));
 const accountInitial = computed(() => Array.from(props.username)[0]?.toUpperCase() || 'O');
 const scrollArea = ref<HTMLDivElement>();
 const pinnedToBottom = ref(true);
@@ -96,25 +88,8 @@ const retrying = computed(() => Boolean(pending.value));
 const canSend = computed(() => ready.value && !sending.value
   && !watchOnly.value && !externalRunning.value && (retrying.value || (!currentRun.value && Boolean(draft.value.trim()))));
 const switchingServer = computed(() => Boolean(agentId.value && previouslyConfiguredServer.value && previouslyConfiguredServer.value !== agent.serverId));
-const currentWorkspace = computed(() => activeSession.value?.cwd || activeAgent.value?.cwd || (activeServer.value && workspaceRoots.get(activeServer.value.id)) || '');
-const connectionLabel = computed(() => ({
-  offline: '未连接', connecting: '正在连接', online: '已连接', reconnecting: '正在重连',
-})[agentStatus.value]);
 const connecting = computed(() => loading.value || agentStatus.value === 'connecting' || agentStatus.value === 'reconnecting');
 const isRunning = computed(() => Boolean(currentRun.value) || externalRunning.value);
-const latestRun = computed(() => timeline.value.runs.at(-1));
-const hasExecutionDetails = computed(() => isRunning.value || timeline.value.tools.length > 0);
-const isDetailsExpanded = computed(() => detailsPreference.get(activeChatKey.value)
-  ?? (isWideWindow.value && hasExecutionDetails.value));
-const executionStatus = computed(() => {
-  if (isRunning.value) return '执行中';
-  if (!latestRun.value) return connectionLabel.value;
-  return { running: '执行中', completed: '已完成', failed: '执行失败', interrupted: '已停止' }[latestRun.value.state];
-});
-const executionPermission = computed(() => {
-  if (activeSession.value?.canContinue === false) return '只读历史';
-  return activeAgent.value?.mode === 'workspace-write' ? '可写工作目录' : '只读';
-});
 const sessionStatus = computed(() => isRunning.value ? '执行中' : loading.value ? '正在加载' : '当前 Session');
 const turns = computed(() => {
   const data = new Map(timeline.value.runs.map((run) => [run.id, { ...run, messages: [] as typeof timeline.value.messages, tools: [] as typeof timeline.value.tools }]));
@@ -179,11 +154,6 @@ async function switchConversationSession(id: string) {
   finally { isSwitchingSession.value = false; }
 }
 
-function toggleExecutionDetails() {
-  detailsPreference.set(activeChatKey.value, !isDetailsExpanded.value);
-  closeConversationSettings();
-}
-
 function scrollLatest(behavior: ScrollBehavior = 'instant') {
   if (scrollArea.value) scrollArea.value.scrollTo({ top: scrollArea.value.scrollHeight, behavior });
 }
@@ -235,7 +205,7 @@ watch(activeChatKey, (key, old) => {
   historyError.value = '';
   restoreScroll(key);
 }, { flush: 'sync' });
-watch(() => [timeline.value.lastSeq, timeline.value.messages.at(-1)?.id, timeline.value.messages.at(-1)?.text, isDetailsExpanded.value, isSidebarExpanded.value], () => {
+watch(() => [timeline.value.lastSeq, timeline.value.messages.at(-1)?.id, timeline.value.messages.at(-1)?.text, isSidebarExpanded.value], () => {
   if (pinnedToBottom.value) void nextTick(() => scrollLatest());
 });
 
@@ -539,10 +509,6 @@ function select(id: string) {
             </ul>
             <p v-else class="form-hint">{{ connecting ? '正在加载 Session…' : '连接 Agent 后可查看 Session。' }}</p>
             <footer class="conversation-settings-actions">
-              <button type="button" class="secondary compact" @click="toggleExecutionDetails">
-                <component :is="isDetailsExpanded ? PanelRightClose : PanelRightOpen" :size="15" />
-                {{ isDetailsExpanded ? '收起执行详情' : '展开执行详情' }}
-              </button>
               <button v-if="sessions.length" type="button" class="secondary compact" :disabled="agentStatus !== 'online'" @click="openSessions">管理 Session</button>
               <button type="button" class="icon-button" aria-label="Agent 设置" title="Agent 设置" @click="editAgent(activeAgent.id)"><Settings2 :size="16" /></button>
             </footer>
@@ -566,7 +532,7 @@ function select(id: string) {
         <button type="button" class="import-link" @click="navigate('compute')">导入已有 Agent</button>
       </div>
 
-      <div v-else class="chat-body" :class="{ 'with-execution': isDetailsExpanded }">
+      <div v-else class="chat-body">
         <section class="conversation" aria-label="聊天记录">
           <div ref="scrollArea" class="message-scroll" @scroll.passive="updateScroll">
             <div v-if="!turns.length && connecting" class="chat-empty" role="status"><span class="pulse"></span>{{ agentStatus === 'reconnecting' ? '正在重连' : '正在打开私聊' }}</div>
@@ -628,7 +594,6 @@ function select(id: string) {
                 :disabled="retrying" rows="2" maxlength="32000" @keydown="composerKey"></textarea>
               <div class="composer-controls">
                 <span v-if="retrying">此消息待确认，可重新发送</span>
-                <span v-else class="composer-harness"><Terminal :size="14" />Codex CLI</span>
                 <button v-if="(activeSession?.attached || activeSession?.source === 'codex') && !currentRun && !retrying" type="button" class="secondary compact" @click="orbit.watchSession">监看</button>
                 <button v-if="currentRun && !retrying" class="send stop" type="button" aria-label="停止当前回合" title="停止当前回合" @click="stop"><Square :size="11" fill="currentColor" />停止回合</button>
                 <button v-else class="send" type="submit" :aria-label="retrying ? '重新发送' : '发送消息'" :title="retrying ? '重新发送' : '发送消息'" :disabled="!canSend"><ArrowUp :size="15" />{{ retrying ? '重试' : '发送' }}</button>
@@ -637,24 +602,6 @@ function select(id: string) {
             <p v-if="ready && !watchOnly && !externalRunning" class="composer-keyboard">Enter 发送 · Shift + Enter 换行</p>
           </div>
         </section>
-        <aside v-if="isDetailsExpanded" class="execution-pane" aria-labelledby="execution-title">
-          <div class="execution-heading"><h2 id="execution-title">执行详情</h2><Terminal :size="17" /></div>
-          <div class="execution-status">
-            <span :class="{ 'is-running': isRunning }">{{ executionStatus }}</span>
-            <p v-if="isRunning && activeServer">当前回合在 {{ activeServer.name }} 上运行。</p>
-            <p v-else-if="latestRun?.error">{{ latestRun.error }}</p>
-          </div>
-          <h2>执行环境</h2>
-          <dl class="execution-environment">
-            <div><dt>Compute</dt><dd>{{ activeServer?.name || '待配置' }}</dd></div>
-            <div><dt>工作目录</dt><dd><code>{{ currentWorkspace || '待连接' }}</code></dd></div>
-            <div><dt>执行权限</dt><dd>{{ executionPermission }}</dd></div>
-            <div><dt>Harness</dt><dd>Codex CLI</dd></div>
-          </dl>
-          <h2>执行记录</h2>
-          <RunTools v-if="timeline.tools.length" :tools="timeline.tools" plain />
-          <p v-else class="form-hint">暂无执行记录</p>
-        </aside>
       </div>
     </main>
 
