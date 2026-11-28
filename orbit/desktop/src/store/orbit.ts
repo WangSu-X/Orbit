@@ -1,10 +1,11 @@
-import { computed, onUnmounted, reactive, ref, shallowReactive, watch } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref, shallowReactive, watch } from 'vue';
 
 import { passwordChangedCloseCode } from '@orbit/host/protocol';
 import type { Agent, ChatPreview, RunState, Session, Timeline, TimelineEvent } from '@orbit/host/protocol';
 
 import { normalizeFingerprint, normalizeServerAddress } from '../api/address';
 import { rpcLink } from '../api/orbit';
+import { removeServerCredential, saveServerCredential, savedServerCredentials } from './accounts';
 import { messageFor } from '../utils/errors';
 import { agentSettings, loadCatalog, saveCatalog, signature } from './catalog';
 import type { AgentInput, LocalAgent, ServerInput, ServerProfile } from './catalog';
@@ -67,6 +68,23 @@ export function useOrbit(accountId: string) {
   let selectionGeneration = 0;
   let sessionGeneration = 0;
   let subscription: { unsubscribe: () => void } | undefined;
+
+  onMounted(() => {
+    const credentials = savedServerCredentials(accountId);
+    for (const server of servers.value) {
+      const credential = credentials[server.id];
+      if (!credential) continue;
+      if (credential.fingerprint !== server.fingerprint) {
+        computeErrors.set(server.id, '服务器证书已变更，请重新验证并连接。');
+        continue;
+      }
+      void openServer(server, credential.password)
+        .then(() => {
+          if (activeServer.value?.id === server.id) return select(catalog.selectedId, true);
+        })
+        .catch((cause) => { computeErrors.set(server.id, messageFor(cause)); });
+    }
+  });
 
   function computeName(id: string | null) {
     return servers.value.find((item) => item.id === id)?.name ?? '';
@@ -539,6 +557,7 @@ export function useOrbit(accountId: string) {
   async function removeServer(id: string) {
     const wasActive = activeServer.value?.id === id;
     forgetServer(id);
+    await removeServerCredential(accountId, id);
     for (const agent of agents.value) {
       if (agent.serverId !== id) continue;
       agent.serverId = null;
@@ -583,6 +602,7 @@ export function useOrbit(accountId: string) {
         if (!matches) agent.cwd = '';
       }
       forgetServer(existing.id);
+      await removeServerCredential(accountId, existing.id);
       catalog.servers = servers.value.map((item) => item.id === existing.id ? server : item);
       importAgents(server.id, remoteAgents);
       if (wasActive) await select();
@@ -590,12 +610,14 @@ export function useOrbit(accountId: string) {
       catalog.servers.push(server);
       importAgents(server.id, remoteAgents);
     }
+    await saveServerCredential(accountId, server.id, password, fingerprint);
     return server.id;
   }
 
   async function authorize(server: ServerProfile, password: string, fingerprint: string | undefined) {
     if (password.length < 4 || password.length > 256) throw new Error('请输入服务器密码。');
     await openServer({ ...server, fingerprint }, password);
+    await saveServerCredential(accountId, server.id, password, fingerprint);
     server.fingerprint = fingerprint;
     if (activeServer.value?.id === server.id) await select(activeAgent.value?.id, true);
   }

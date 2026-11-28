@@ -13,6 +13,7 @@ interface StoredAccount extends Account {
 interface NativeAccounts {
   accounts: StoredAccount[];
   activeId: string | null;
+  serverCredentials?: Record<string, Record<string, { password: string; fingerprint?: string }>>;
 }
 
 const accountsKey = 'orbit.accounts.v1';
@@ -31,7 +32,7 @@ function readAccounts() {
 }
 
 async function saveNativeAccounts(accounts: StoredAccount[], activeId: string | null) {
-  const next = { accounts, activeId };
+  const next: NativeAccounts = { ...nativeAccounts, accounts, activeId };
   await invoke('write_native_accounts', { accounts: JSON.stringify(next) });
   nativeAccounts = next;
 }
@@ -50,6 +51,7 @@ export async function activeAccount() {
       sessionStorage.removeItem(sessionKey);
     } else {
       nativeAccounts = JSON.parse(saved) as NativeAccounts;
+      nativeAccounts.serverCredentials ??= {};
     }
     const account = nativeAccounts.accounts.find(({ id }) => id === nativeAccounts.activeId);
     return account ? { id: account.id, username: account.username } : null;
@@ -59,6 +61,30 @@ export async function activeAccount() {
     const account = readAccounts().find((entry) => entry.id === id);
     return account ? { id: account.id, username: account.username } : null;
   } catch { return null; }
+}
+
+export function savedServerCredentials(accountId: string): Record<string, { password: string; fingerprint?: string }> {
+  if (!isAndroidApp) return {};
+  return nativeAccounts.serverCredentials?.[accountId] ?? {};
+}
+
+export async function saveServerCredential(
+  accountId: string, serverId: string, password: string, fingerprint: string | undefined,
+) {
+  if (!isAndroidApp) return;
+  const serverCredentials = nativeAccounts.serverCredentials ??= {};
+  const accountCredentials = serverCredentials[accountId] ??= {};
+  accountCredentials[serverId] = { password, fingerprint };
+  await saveNativeAccounts(nativeAccounts.accounts, nativeAccounts.activeId);
+}
+
+export async function removeServerCredential(accountId: string, serverId: string) {
+  if (!isAndroidApp) return;
+  const accountCredentials = nativeAccounts.serverCredentials?.[accountId];
+  if (!accountCredentials?.[serverId]) return;
+  delete accountCredentials[serverId];
+  if (!Object.keys(accountCredentials).length) delete nativeAccounts.serverCredentials?.[accountId];
+  await saveNativeAccounts(nativeAccounts.accounts, nativeAccounts.activeId);
 }
 
 async function passwordDigest(password: string, salt: string) {
