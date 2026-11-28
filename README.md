@@ -1,9 +1,9 @@
 # Orbit
 
-Orbit 是一个通过网络与远端 Agent 聊天的桌面客户端。先创建 Agent，它会立即出现在私聊列表。为 Agent 选择服务器、Harness 后端与工作目录后，就能发消息、查看执行进度或停止回合。Orbit Host 负责远端执行和保存历史。客户端关掉以后，Host 仍能继续执行。
+Orbit 是一个通过网络与远端 Agent 聊天的桌面和 Android 客户端。先创建 Agent，它会立即出现在私聊列表。为 Agent 选择服务器、Harness 后端与工作目录后，就能发消息、查看执行进度或停止回合。Orbit Host 负责远端执行和保存历史。客户端关掉以后，Host 仍能继续执行。
 
 ```text
-Vue 3 桌面界面 ── tRPC WebSocket ── Orbit Host
+Vue 3 客户端 ── tRPC WebSocket ── Orbit Host
                                           ├─ SQLite WAL
                                           └─ 常驻 Codex App Server（stdio）
 ```
@@ -14,15 +14,14 @@ Vue 3 桌面界面 ── tRPC WebSocket ── Orbit Host
 .
 ├── orbit/
 │   ├── server/   # Compute 上运行的 Orbit Host
-│   ├── desktop/  # Vue + Tauri 桌面端
-│   └── mobile/   # 移动端预留
+│   └── desktop/  # 桌面和 Android 共用的 Vue + Tauri 客户端
 ├── docs/
 └── scripts/
 ```
 
 各子项目的测试放在自己的 `test/` 目录中。技术探测记录见 [TECHNICAL-SPIKE.md](docs/TECHNICAL-SPIKE.md)。
 
-桌面端 Vue 源码位于 `orbit/desktop/src/`。
+客户端 Vue 源码位于 `orbit/desktop/src/`。
 
 ```text
 src/
@@ -108,7 +107,7 @@ docker run --rm --pull=never --network host \
 
 使用本机初始密码连接容器内的 Host。远端直连时，将上面的绑定地址、证书和密码设置传入容器。`workspace` 里的文件由 Agent 操作。容器中的工作路径与宿主机保持一致，Codex 通过本机私有 Unix socket 接收请求，并继续使用宿主机的登录。若桥接进程被强制终止，重新启动前删除该部署目录内残留的 `codex.sock`。
 
-## 连接桌面客户端
+## 连接客户端
 
 首次打开客户端时，注册一个本机账户。账户和对应的 Agent、Compute 配置保存在当前设备，登录后加载对应配置。连接 Compute 时使用对应的 Host 密码。
 
@@ -131,7 +130,28 @@ pnpm desktop
 pnpm --filter @orbit/desktop tauri build --bundles app
 ```
 
-构建的应用位于 `orbit/desktop/src-tauri/target/release/bundle/macos/Orbit.app`。Windows 和 Linux 桌面使用相应系统的 Tauri 构建工具。此版本在 macOS 构建与验收，Android 和群聊留待后续。
+构建的应用位于 `orbit/desktop/src-tauri/target/release/bundle/macos/Orbit.app`。Windows 和 Linux 桌面使用相应系统的 Tauri 构建工具。
+
+## 构建 Android APK
+
+安装 JDK 21、Android SDK Platform 36、Build-Tools 36、Platform-Tools 和 NDK `27.0.12077973`。将 `JAVA_HOME`、`ANDROID_HOME` 和 `NDK_HOME` 指向对应的安装目录，并将 `adb` 加入 `PATH`。以下命令构建适用于 ARM64 手机的调试包。
+
+```sh
+pnpm install --frozen-lockfile
+rustup target add aarch64-linux-android
+pnpm android:build --debug --target aarch64
+adb install -r orbit/desktop/src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+```
+
+启动 Android 模拟器后，可用 `pnpm android` 打开支持热更新的开发版。
+
+### 在手机上连接 Mac
+
+1. 将手机和 Mac 接入同一个局域网。按「让其他机器直连」启动 Mac 上的 Orbit Host，`ORBIT_BIND_ADDRESS` 可设为 Mac 的局域网 IP。TLS 证书的 SAN 需要包含客户端使用的 IP 或域名。
+2. Android 调试版支持用户安装的 CA。使用自建 CA 时，在 Android 系统设置中安装该 CA 的公开证书。
+3. 打开 Android 客户端并注册本机账户，在「Compute → 添加 Compute」填入 `wss://<Mac 的局域网 IP>:8787` 和 Host 密码，然后创建 Agent 发消息。
+
+Android Studio 模拟器可用 `10.0.2.2` 访问 Mac 的回环地址。用这个地址联调时，证书的 SAN 也需要包含 `10.0.2.2`。
 
 ## 验证
 

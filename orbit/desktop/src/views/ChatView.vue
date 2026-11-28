@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {
   ArrowDown, ArrowRight, ArrowUp, Check, ChevronRight, CircleAlert, Clock, LoaderCircle, MessageSquare,
-  Orbit, Plus, Settings, Settings2, Square, X,
+  Orbit, PanelLeftClose, PanelLeftOpen, Plus, Settings, Settings2, Square, X,
 } from 'lucide-vue-next';
 import { computed, nextTick, reactive, ref, watch } from 'vue';
 
@@ -221,10 +221,18 @@ defineExpose({ leave, closeConversationSettings });
       <p v-else class="empty-list">还没有私聊</p>
     </section>
   </aside>
+  <button v-if="isActive && isSidebarExpanded" type="button" class="mobile-sidebar-backdrop"
+    aria-label="关闭 Agent 列表" @click="isSidebarExpanded = false"></button>
 
-    <main v-if="isActive" class="workspace">
+  <main v-if="isActive" class="workspace">
     <header class="workspace-header chat-header" :aria-label="activeAgent ? activeAgent.name + ' 的私聊' : '对话'">
       <template v-if="activeAgent">
+        <button type="button" class="icon-button mobile-sidebar-trigger"
+          :aria-label="isSidebarExpanded ? '关闭 Agent 列表' : '选择 Agent'"
+          :aria-expanded="isSidebarExpanded" aria-controls="chat-sidebar"
+          @click="isSidebarExpanded = !isSidebarExpanded">
+          <component :is="isSidebarExpanded ? PanelLeftClose : PanelLeftOpen" :size="19" />
+        </button>
         <h1 class="header-avatar">
           <span class="sr-only">{{ activeAgent.name }}</span>
           <button type="button" class="avatar-edit-button" :aria-label="'更换 ' + activeAgent.name + ' 的头像'"

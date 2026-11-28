@@ -10,6 +10,8 @@
     "check": "pnpm -r check",
     "host": "pnpm --filter @orbit/host start",
     "desktop": "pnpm --filter @orbit/desktop tauri dev",
+    "android": "pnpm --filter @orbit/desktop android:dev",
+    "android:build": "pnpm --filter @orbit/desktop android:build",
     "test": "pnpm --filter @orbit/host test"
   }
 }

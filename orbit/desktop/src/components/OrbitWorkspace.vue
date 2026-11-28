@@ -21,7 +21,7 @@ const { page, navigate: setPage } = useNavigation();
 const chatView = ref<InstanceType<typeof ChatView>>();
 const dialogs = ref<InstanceType<typeof OrbitDialogs>>();
 const isDialogOpen = ref(false);
-const isSidebarExpanded = ref(true);
+const isSidebarExpanded = ref(window.matchMedia('(min-width: 641px)').matches);
 const agentSearch = ref('');
 const computeSearch = ref('');
 
@@ -59,6 +59,7 @@ function connectAgent() {
 
 function select(id: string) {
   navigate('chats');
+  if (window.matchMedia('(max-width: 640px)').matches) isSidebarExpanded.value = false;
   if (id === activeAgent.value?.id) return;
   chatView.value?.closeConversationSettings();
   void orbit.select(id);
