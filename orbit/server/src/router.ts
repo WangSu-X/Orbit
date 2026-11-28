@@ -15,7 +15,9 @@ interface Options {
   store: OrbitStore;
   password: HostPassword;
   workspaceRoot: string;
+  sessionRoots?: string[];
   codexSessionScope?: 'workspace' | 'account';
+  fullAccessAgentId?: string;
   command: string;
   socket?: string;
 }
@@ -37,8 +39,9 @@ const agentSettings = z.object({
   backend: z.literal('codex').default('codex'),
 });
 
-export function createOrbitRouter({ store, password, workspaceRoot, codexSessionScope = 'workspace', command, socket }: Options) {
+export function createOrbitRouter({ store, password, workspaceRoot, sessionRoots = [], codexSessionScope = 'workspace', fullAccessAgentId, command, socket }: Options) {
   const codex = new CodexServer({ cwd: workspaceRoot, command, socket });
+  const allowedSessionRoots = [workspaceRoot, ...sessionRoots];
   const history = new SessionHistory(store, codex);
   const workers = new Map<string, { worker: ReturnType<CodexServer['turn']>; done: Promise<void> }>();
   const authorized = t.procedure.use(async ({ ctx, next }) => {
@@ -50,13 +53,19 @@ export function createOrbitRouter({ store, password, workspaceRoot, codexSession
     return next({ ctx: { access } });
   });
 
-  function resolveWorkspace(path: string) {
+  function resolveWorkspace(path: string, roots = [workspaceRoot]) {
     try {
       const cwd = realpathSync(resolve(workspaceRoot, path || '.'));
-      const subpath = relative(workspaceRoot, cwd);
-      if (subpath === '..' || subpath.startsWith('..' + sep) || isAbsolute(subpath) || !statSync(cwd).isDirectory()) return;
-      return cwd;
+      const isAllowed = roots.some((root) => {
+        const subpath = relative(root, cwd);
+        return subpath !== '..' && !subpath.startsWith('..' + sep) && !isAbsolute(subpath);
+      });
+      if (isAllowed && statSync(cwd).isDirectory()) return cwd;
     } catch { return undefined; }
+  }
+
+  function resolveSessionWorkspace(path: string) {
+    return resolveWorkspace(path, allowedSessionRoots);
   }
 
   function checkedWorkspace(path: string) {
@@ -81,13 +90,13 @@ export function createOrbitRouter({ store, password, workspaceRoot, codexSession
   function discoverable(thread: unknown) {
     const session = codexSession(thread);
     if (!session || !isAbsolute(session.cwd)) return;
-    const cwd = resolveWorkspace(session.cwd);
+    const cwd = resolveSessionWorkspace(session.cwd);
     if (!cwd && codexSessionScope !== 'account') return;
     return { ...session, cwd: cwd ?? session.cwd, canContinue: Boolean(cwd) };
   }
 
   function sessionCapabilities(session: Session): Session {
-    return session.cwd === null ? session : { ...session, canContinue: Boolean(resolveWorkspace(session.cwd)) };
+    return session.cwd === null ? session : { ...session, canContinue: Boolean(resolveSessionWorkspace(session.cwd)) };
   }
 
   const router = t.router({
@@ -135,7 +144,8 @@ export function createOrbitRouter({ store, password, workspaceRoot, codexSession
         agentFor(input.conversationId);
         const result = await codex.query('thread/list', {
           cursor: input.cursor, limit: 30, sortKey: 'updated_at', sortDirection: 'desc',
-          ...(codexSessionScope === 'account' ? { modelProviders: [], sourceKinds: ['cli', 'vscode', 'exec', 'appServer'] } : {}),
+          ...(codexSessionScope === 'account' || sessionRoots.length
+            ? { modelProviders: [], sourceKinds: ['cli', 'vscode', 'exec', 'appServer'] } : {}),
         });
         return {
           sessions: (Array.isArray(result.data) ? result.data : []).flatMap((thread) => {
@@ -167,31 +177,39 @@ export function createOrbitRouter({ store, password, workspaceRoot, codexSession
         clientMessageId: z.uuid(),
         text: z.string().trim().min(1).max(32_000),
         continueImported: z.boolean().optional(),
-      })).mutation(async ({ input }) => {
+      })).mutation(async ({ input, ctx }) => {
         const agent = agentFor(input.conversationId);
         const session = sessionFor(input);
         const duplicate = store.existingRun(agent.conversationId, session.id, input.clientMessageId);
         if (duplicate) return { runId: duplicate };
-        const cwd = resolveWorkspace(session.cwd ?? agent.cwd);
+        const isImported = session.attached || session.source === 'codex';
+        let cwd = isImported && session.cwd !== null
+          ? resolveSessionWorkspace(session.cwd) : resolveWorkspace(agent.cwd);
         if (!cwd) {
-          if (session.attached || session.source === 'codex') {
-            throw new TRPCError({ code: 'FORBIDDEN', message: '该 Codex Session 的工作目录不在 Host 工作根目录内，只能查看历史。' });
+          if (isImported) {
+            throw new TRPCError({ code: 'FORBIDDEN', message: '该 Codex Session 的目录不存在或未获 Host 授权，只能查看历史。' });
           }
           throw new TRPCError({ code: 'BAD_REQUEST', message: '请选择 Host 工作根目录下已存在的目录。' });
         }
-        if (session.attached || session.source === 'codex') {
-          if (!input.continueImported) throw new TRPCError({ code: 'PRECONDITION_FAILED', message: '请先选择继续对话。' });
+        if (isImported && !input.continueImported) {
+          throw new TRPCError({ code: 'PRECONDITION_FAILED', message: '请先选择继续对话。' });
         }
-        if (session.source === 'codex') {
+        if (isImported && session.threadId) {
           const [result] = await Promise.all([
             codex.query('thread/read', { threadId: session.threadId, includeTurns: false }),
             history.page(agent.conversationId, session),
           ]);
+          const current = codexSession(result.thread);
+          cwd = current && isAbsolute(current.cwd) ? resolveSessionWorkspace(current.cwd) : undefined;
+          if (!cwd) {
+            throw new TRPCError({ code: 'FORBIDDEN', message: '该 Codex Session 的目录不存在或未获 Host 授权，只能查看历史。' });
+          }
           const observed = result.thread as { status?: { type?: string } } | undefined;
           if (observed?.status?.type === 'active' || store.hasExternalRun(session.id)) {
             throw new TRPCError({ code: 'CONFLICT', message: 'Codex 正在执行此 Session，请在当前回合结束后继续。' });
           }
         }
+        ctx.access.throwIfAborted();
         agentFor(input.conversationId);
         const started = store.begin(agent.conversationId, session.id, input.clientMessageId, input.text);
         if (!started) throw new TRPCError({ code: 'CONFLICT', message: '此会话已有一个回合正在运行。' });
@@ -199,7 +217,8 @@ export function createOrbitRouter({ store, password, workspaceRoot, codexSession
         const { runId, assistantId } = started;
         let worker: ReturnType<CodexServer['turn']>;
         try {
-          worker = codex.turn({ ...agent, cwd, threadId: session.threadId });
+          const mode = agent.id === fullAccessAgentId ? 'danger-full-access' : agent.mode;
+          worker = codex.turn({ ...agent, cwd, threadId: session.threadId, mode });
         } catch (error) {
           store.finish(session.id, runId, 'failed', (error as Error).message.slice(0, 600));
           return { runId };

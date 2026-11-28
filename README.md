@@ -39,6 +39,16 @@ src/
 
 ## 启动远端 Host
 
+### macOS 应用
+
+解压 `Orbit-Host-macos.zip`，打开 `Orbit Host.app` 并点击「启动 Host」。应用会选择一个可用的私有 IPv4 地址，默认端口为 `8787`。窗口显示连接地址和证书指纹，方便复制到手机或桌面的 Compute 设置。首次使用默认初始密码为 `123456`，也可在启动前填写自己的密码。
+
+应用内置 Node.js 和 Host 依赖。执行 Agent 任务需要这台 Mac 上已安装并登录的 Codex CLI，可在窗口里指定其路径。应用默认将服务数据与工作目录分别保存在 `~/Library/Application Support/Orbit Host/data` 和 `~/Library/Application Support/Orbit Host/workspace`。可在窗口里选择其他工作目录。退出应用会停止由它启动的 Host。
+
+在目标架构的 Mac 上运行 `pnpm host:app`，构建产物位于 `dist/host-macos/`。构建需要 Node、pnpm 和 Xcode Command Line Tools，内置的 Node.js 归档会校验 SHA‑256。本地构建使用临时签名，可以用 `ORBIT_CODESIGN_IDENTITY` 指定代码签名身份。
+
+### 命令行
+
 依赖 Node.js 24 LTS、pnpm 11、完整的 Codex CLI 发行包，以及远端用户已经配置好的 Codex 登录。将项目复制到目标机，在仓库根目录执行：
 
 ```sh
@@ -57,6 +67,20 @@ Host 默认监听 `127.0.0.1:8787`，本机初始密码为 `1234`。首次启动
 Host 在收到第一条消息时启动 Codex App Server。多个私聊共享这个进程，各自使用独立的 Codex 线程。Host 会直接复用已加载的线程，Codex 或 Host 重启后再按需恢复。
 
 ### 让其他机器直连
+
+#### 同一局域网内
+
+将 `ORBIT_BIND_ADDRESS` 设为 Host 的私有 IPv4 地址，并开启局域网模式。首次启动时，Host 使用 OpenSSL 生成证书并将它保存在数据目录，终端会打印证书的 SHA-256 指纹。新数据目录默认密码为 `123456`，也可用 `ORBIT_PASSWORD` 指定至少 6 个字符的初始密码。重启时会复用已有证书和密码。局域网模式要求绑定单个私有 IPv4 地址。
+
+```sh
+export ORBIT_LAN=1
+export ORBIT_BIND_ADDRESS=192.168.1.102  # 替换为运行 Host 的机器的 IP
+pnpm host
+```
+
+在 Orbit 桌面或 Android 应用中，填入 WSS 地址、Host 密码及从 Host 启动终端复制的证书指纹。应用在发送密码前校验证书指纹，并在连接成功后保存指纹。更换 Host 证书时，从 Host 终端核对新指纹后更新 Compute 配置。使用独立浏览器页面时可采用下面的受信证书方式。
+
+#### 使用受信证书
 
 将 `ORBIT_BIND_ADDRESS` 设为服务网卡的地址，或设为 `0.0.0.0` 监听所有 IPv4 网卡，同时通过 `ORBIT_TLS_CERT` 和 `ORBIT_TLS_KEY` 指定客户端信任的证书和私钥。远端直连需要至少 12 个字符的密码。新 Host 在首次启动时通过 `ORBIT_PASSWORD` 设置初始密码。已有本地 Host 可先在 Compute 卡片中改密，再切换到远端监听。
 
@@ -113,12 +137,18 @@ docker run --rm --pull=never --network host \
 
 1. 打开「Compute」，点「添加 Compute」，输入服务器地址和密码。可以连接多台 Compute，每张卡片显示各自的连接状态。
 2. 在「Agents」里新建 Agent，选择一台 Compute。可在「高级设置」中选择工作目录和执行权限。默认使用 Compute 的工作根目录，权限为只读。
-3. 在私聊发送消息。短暂断线后客户端会续接事件。重开客户端后要重新登录，并再次输入 Host 密码。连接已有 Host 时，选择「导入 Agent」可继续已有的聊天。
+3. 在私聊发送消息。短暂断线后客户端会续接事件。Android 重新打开时会恢复本机登录，退出登录会清除该状态。应用进程重启后仍需输入 Host 密码。连接已有 Host 时，选择「导入 Agent」可继续已有的聊天。
 4. 连接后，可以在对应 Compute 卡片上点「修改密码」。当前客户端用新密码重连，其他客户端需重新输入。
 
 在私聊顶部可以切换 Session、新建 Session，或打开这台 Compute 工作根目录下已有的 Codex 会话。初次打开显示最近十条消息，上滑可加载更早记录。接入的会话先进入监看，选择「继续对话」后可以发送。独立 Codex 进程的历史按已保存的记录定期刷新，Orbit 发起的回合实时显示。
 
-个人 Host 可以设置 `ORBIT_CODEX_SESSION_SCOPE=account`，让通过 Host 认证的客户端查找同一 Codex 账号下未归档的 CLI、编辑器和其他顶层会话。默认值 `workspace` 只查找 Host 工作根目录内的会话。工作根目录之外或目录已不存在的会话仅供查看历史。`ORBIT_WORKSPACE_ROOT` 继续限制 Agent 可使用的工作目录。
+需要 Agent 主动向已有 Codex 会话发送消息时，在 macOS Host 停止服务，从「完整权限 Agent」选择发起消息的 Agent，再启动 Host。用自然语言要求它通过 `codex exec resume --all <会话名或 ID> <消息>` 继续同一 Codex 用户的原会话。`--all` 允许按名称查找其他工作目录的会话。同名会话用 ID 指定。
+
+命令行启动 Host 时可设置 `ORBIT_FULL_ACCESS_AGENT_ID` 为现有 Orbit Agent 的 ID。完整权限默认关闭。开启后，能登录 Host 的客户端可以通过该 Agent 使用 Host 所在系统用户的文件和网络权限。由 `codex exec resume` 启动的回合使用子 Codex 进程自己的执行配置。
+
+想继续其他项目的历史会话，可以在 macOS Host 应用中停止服务，在「额外工作目录」点击「添加…」并选择项目目录，再启动 Host。命令行部署可设置 `ORBIT_CODEX_SESSION_ROOTS='["/absolute/path/to/project"]'`。选中的目录及其子目录内的历史会话可发现和继续。创建 Agent 时仍以 `ORBIT_WORKSPACE_ROOT` 为其可选工作目录。
+
+个人 Host 可以设置 `ORBIT_CODEX_SESSION_SCOPE=account`，让通过 Host 认证的客户端查找同一 Codex 账号下未归档的 CLI、编辑器和其他顶层会话。默认值 `workspace` 将搜索结果限制在已授权目录内。Account 模式下，未授权或已经不存在的目录中的会话仅供查看历史。
 
 升级旧版本时，首次注册的本机账户会接收原有的 Compute 和 Agent 记录。旧桌面端的 SSH 主机名和 Host 端口会转换成直接连接地址。升级并启用远端监听后，即可用服务器密码连接这些 Host。
 
@@ -147,11 +177,11 @@ adb install -r orbit/desktop/src-tauri/gen/android/app/build/outputs/apk/univers
 
 ### 在手机上连接 Mac
 
-1. 将手机和 Mac 接入同一个局域网。按「让其他机器直连」启动 Mac 上的 Orbit Host，`ORBIT_BIND_ADDRESS` 可设为 Mac 的局域网 IP。TLS 证书的 SAN 需要包含客户端使用的 IP 或域名。
-2. Android 调试版支持用户安装的 CA。使用自建 CA 时，在 Android 系统设置中安装该 CA 的公开证书。
-3. 打开 Android 客户端并注册本机账户，在「Compute → 添加 Compute」填入 `wss://<Mac 的局域网 IP>:8787` 和 Host 密码，然后创建 Agent 发消息。
+1. 将手机和 Mac 接入同一个局域网，在 Mac 上打开 Orbit Host 应用并点击「启动 Host」，或按「同一局域网内」在终端启动。
+2. 在 Android 客户端注册本机账户，打开「Compute → 添加 Compute」，填入 `wss://<Mac 的局域网 IP>:8787`、Host 密码和 Host 显示的 SHA-256 指纹。
+3. 连接成功后创建 Agent 并发消息。
 
-Android Studio 模拟器可用 `10.0.2.2` 访问 Mac 的回环地址。用这个地址联调时，证书的 SAN 也需要包含 `10.0.2.2`。
+Android Studio 模拟器可直接使用 Mac 的局域网 IP 连接这种 Host。
 
 ## 验证
 

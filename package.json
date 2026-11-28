@@ -9,6 +9,7 @@
     "build": "pnpm -r build",
     "check": "pnpm -r check",
     "host": "pnpm --filter @orbit/host start",
+    "host:app": "node scripts/build-host-app.mjs",
     "desktop": "pnpm --filter @orbit/desktop tauri dev",
     "android": "pnpm --filter @orbit/desktop android:dev",
     "android:build": "pnpm --filter @orbit/desktop android:build",

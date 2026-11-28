@@ -15,7 +15,6 @@ const isSidebarExpanded = defineModel<boolean>('sidebarExpanded', { required: tr
       :class="{ 'nav-item--active': page === item.id }" :aria-label="item.label" :title="item.label"
       :aria-current="page === item.id ? 'page' : undefined" @click="emit('navigate', item.id)">
       <component :is="item.icon" :size="19" :stroke-width="1.8" />
-      <span class="mobile-tab-label">{{ item.label }}</span>
     </button>
     <div class="rail-actions">
       <button v-if="page === 'chats'" type="button" class="nav-item sidebar-toggle" aria-controls="chat-sidebar"
@@ -27,7 +26,6 @@ const isSidebarExpanded = defineModel<boolean>('sidebarExpanded', { required: tr
       <button type="button" class="nav-item account-trigger" :class="{ 'nav-item--active': page === 'settings' }"
         aria-label="设置" title="设置" :aria-current="page === 'settings' ? 'page' : undefined" @click="emit('navigate', 'settings')">
         <Settings :size="19" :stroke-width="1.8" />
-        <span class="mobile-tab-label">设置</span>
       </button>
     </div>
   </nav>

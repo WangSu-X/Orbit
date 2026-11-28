@@ -36,6 +36,12 @@ export interface Agent {
   instructions: string;
   mode: AgentMode;
   createdAt: string;
+  preview?: ChatPreview;
+}
+
+export interface ChatPreview {
+  text: string;
+  createdAt: string;
 }
 
 export interface Message {

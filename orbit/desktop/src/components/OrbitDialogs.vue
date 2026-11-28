@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { Bot, Check, ChevronLeft, ChevronRight, Monitor, Plus, X } from 'lucide-vue-next';
+import { isTauri } from '@tauri-apps/api/core';
 import { computed, nextTick, reactive, ref } from 'vue';
 
 import type { CodexSession } from '@orbit/host/protocol';
 
-import { normalizeServerAddress, serverAddress } from '../api/address';
+import { normalizeFingerprint, normalizeServerAddress, serverAddress } from '../api/address';
 import { agentAvatar, randomAvatar } from '../assets/avatars';
 import { emptyAgent, emptyServer } from '../store/catalog';
 import type { ServerProfile } from '../store/catalog';
@@ -28,12 +29,18 @@ const agent = reactive({ ...emptyAgent });
 const avatarTargetId = ref<string>();
 const pickerAvatar = ref('');
 const server = reactive({ ...emptyServer });
+const canUseFingerprint = isTauri();
+const fingerprint = ref('');
 const agentId = ref<string>();
 const agentHasAdvanced = ref(false);
 const serverId = ref<string>();
 const editingServer = computed(() => servers.value.find(({ id }) => id === serverId.value));
 const needsServerPassword = computed(() => {
-  try { return normalizeServerAddress(server.address) !== editingServer.value?.address; }
+  try {
+    const address = normalizeServerAddress(server.address);
+    return address !== editingServer.value?.address
+      || normalizeFingerprint(fingerprint.value, address) !== editingServer.value?.fingerprint;
+  }
   catch { return true; }
 });
 const previouslyConfiguredServer = ref<string | null>(null);
@@ -112,6 +119,7 @@ function editServer(item?: ServerProfile, back: 'agent' | 'compute' = 'compute')
   serverId.value = item?.id;
   serverBack.value = back;
   Object.assign(server, item ? { name: item.name, address: serverAddress(item) } : emptyServer);
+  fingerprint.value = item?.fingerprint || '';
   password.value = '';
   openPanel('server');
 }
@@ -147,7 +155,7 @@ async function saveServer() {
   saving.value = true;
   dialogError.value = '';
   try {
-    const id = await orbit.saveServer({ ...server }, password.value, serverId.value);
+    const id = await orbit.saveServer({ ...server, fingerprint: fingerprint.value }, password.value, serverId.value);
     if (!serverId.value) emit('computeCreated');
     password.value = '';
     if (serverBack.value === 'agent' && id !== agent.serverId) {
@@ -174,6 +182,7 @@ async function removeServer() {
 function access(item: ServerProfile, mode: AccessMode = 'chat') {
   accessTarget.value = item;
   accessMode.value = mode;
+  fingerprint.value = item.fingerprint || '';
   password.value = '';
   openPanel('access');
 }
@@ -183,7 +192,8 @@ async function connect() {
   saving.value = true;
   dialogError.value = '';
   try {
-    await orbit.authorize(accessTarget.value, password.value);
+    const pin = normalizeFingerprint(fingerprint.value, accessTarget.value.address);
+    await orbit.authorize(accessTarget.value, password.value, pin);
     if (accessMode.value === 'import') {
       await orbit.importFrom(accessTarget.value);
       emit('imported');
@@ -343,6 +353,7 @@ defineExpose({ editAgent, editAvatar, editServer, editPassword, access, openSess
     <form v-else-if="panel === 'server'" class="form" @submit.prevent="saveServer">
       <label>服务器地址<input v-model="server.address" data-initial-focus placeholder="127.0.0.1:8787" required spellcheck="false" maxlength="2048" /></label>
       <label v-if="needsServerPassword">服务器密码<input v-model="password" type="password" autocomplete="current-password" required minlength="4" maxlength="256" /></label>
+      <label v-if="canUseFingerprint">证书指纹 <small>局域网 Host 可从启动终端复制</small><input v-model="fingerprint" placeholder="SHA-256 指纹" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128" /></label>
       <label>Compute 名称 <small>可选</small><input v-model="server.name" placeholder="例如 开发服务器" maxlength="80" /></label>
       <p v-if="serverId && needsServerPassword" class="form-hint">保存后，绑定的 Agent 将连接到新地址。</p>
       <p v-if="dialogError" class="form-error" role="alert">{{ dialogError }}</p>
@@ -378,6 +389,7 @@ defineExpose({ editAgent, editAvatar, editServer, editPassword, access, openSess
     <form v-else class="form" @submit.prevent="connect">
       <p v-if="accessTarget" class="form-hint"><strong>{{ accessTarget.name }}</strong> · {{ serverAddress(accessTarget) }}</p>
       <label>服务器密码<input v-model="password" data-initial-focus type="password" autocomplete="current-password" required minlength="4" maxlength="256" /></label>
+      <label v-if="canUseFingerprint">证书指纹 <small>局域网 Host 可从启动终端复制</small><input v-model="fingerprint" placeholder="SHA-256 指纹" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="128" /></label>
       <p v-if="dialogError" class="form-error" role="alert">{{ dialogError }}</p>
       <div class="dialog-actions">
         <button type="button" class="secondary" :disabled="saving" @click="closeDialog">取消</button>

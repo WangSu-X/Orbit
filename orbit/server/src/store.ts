@@ -113,7 +113,19 @@ export class OrbitStore {
   }
 
   listAgents(): Agent[] {
-    return this.db.prepare('SELECT id, conversation_id AS conversationId, name, cwd, instructions, mode, created_at AS createdAt FROM agents WHERE deleted_at IS NULL ORDER BY created_at DESC').all() as Agent[];
+    const rows = this.db.prepare(`
+      SELECT a.id, a.conversation_id AS conversationId, a.name, a.cwd, a.instructions, a.mode, a.created_at AS createdAt,
+        substr(latest.text, 1, 240) AS previewText, latest.created_at AS previewTime
+      FROM agents a LEFT JOIN messages latest ON latest.rowid = (
+        SELECT m.rowid FROM channel_sessions links
+        JOIN runs r ON r.session_id = links.session_id JOIN messages m ON m.run_id = r.id
+        WHERE links.conversation_id = a.conversation_id AND trim(m.text) <> ''
+        ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1
+      )
+      WHERE a.deleted_at IS NULL ORDER BY a.created_at DESC
+    `).all() as (Agent & { previewText: string | null; previewTime: string | null })[];
+    return rows.map(({ previewText, previewTime, ...agent }) => previewTime && previewText
+      ? { ...agent, preview: { text: previewText, createdAt: previewTime } } : agent);
   }
 
   agent(conversationId: string) {
@@ -183,6 +195,8 @@ export class OrbitStore {
     return this.db.transaction(() => {
       this.db.prepare("INSERT OR IGNORE INTO sessions (id, title, thread_id, source, cwd) VALUES (?, ?, ?, 'codex', ?)")
         .run(randomUUID(), thread.title, thread.threadId, thread.cwd);
+      this.db.prepare("UPDATE sessions SET cwd = ? WHERE thread_id = ? AND (source = 'codex' OR cwd IS NULL)")
+        .run(thread.cwd, thread.threadId);
       const { id } = this.db.prepare('SELECT id FROM sessions WHERE thread_id = ?').get(thread.threadId) as { id: string };
       this.db.prepare('INSERT OR IGNORE INTO channel_sessions (conversation_id, session_id, attached) VALUES (?, ?, 1)').run(conversationId, id);
       return this.session(conversationId, id)!;

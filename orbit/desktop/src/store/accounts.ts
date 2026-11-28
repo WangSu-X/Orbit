@@ -1,3 +1,5 @@
+import { invoke, isTauri } from '@tauri-apps/api/core';
+
 import { migrateCatalog } from './catalog';
 
 export interface Account {
@@ -8,14 +10,30 @@ interface StoredAccount extends Account {
   salt: string;
   digest: string;
 }
+interface NativeAccounts {
+  accounts: StoredAccount[];
+  activeId: string | null;
+}
 
 const accountsKey = 'orbit.accounts.v1';
 const sessionKey = 'orbit.account-session.v1';
+const isAndroidApp = isTauri() && /Android/i.test(navigator.userAgent);
+let nativeAccounts: NativeAccounts = { accounts: [], activeId: null };
 const usernameKey = (username: string) => username.trim().normalize('NFKC').toLowerCase();
 
-function readAccounts(): StoredAccount[] {
+function localAccounts(): StoredAccount[] {
   const saved = localStorage.getItem(accountsKey);
   return saved ? JSON.parse(saved) : [];
+}
+
+function readAccounts() {
+  return isAndroidApp ? nativeAccounts.accounts : localAccounts();
+}
+
+async function saveNativeAccounts(accounts: StoredAccount[], activeId: string | null) {
+  const next = { accounts, activeId };
+  await invoke('write_native_accounts', { accounts: JSON.stringify(next) });
+  nativeAccounts = next;
 }
 
 export function hasAccounts() {
@@ -23,7 +41,19 @@ export function hasAccounts() {
   catch { return true; }
 }
 
-export function activeAccount() {
+export async function activeAccount() {
+  if (isAndroidApp) {
+    const saved = await invoke<string | null>('read_native_accounts');
+    if (saved === null) {
+      const previousSession = sessionStorage.getItem(sessionKey);
+      await saveNativeAccounts(localAccounts(), previousSession);
+      sessionStorage.removeItem(sessionKey);
+    } else {
+      nativeAccounts = JSON.parse(saved) as NativeAccounts;
+    }
+    const account = nativeAccounts.accounts.find(({ id }) => id === nativeAccounts.activeId);
+    return account ? { id: account.id, username: account.username } : null;
+  }
   try {
     const id = sessionStorage.getItem(sessionKey);
     const account = readAccounts().find((entry) => entry.id === id);
@@ -41,8 +71,9 @@ async function passwordDigest(password: string, salt: string) {
   return btoa(String.fromCharCode(...new Uint8Array(bits)));
 }
 
-function startSession({ id, username }: Account) {
-  sessionStorage.setItem(sessionKey, id);
+async function startSession({ id, username }: Account, accounts: StoredAccount[]) {
+  if (isAndroidApp) await saveNativeAccounts(accounts, id);
+  else sessionStorage.setItem(sessionKey, id);
   return { id, username };
 }
 
@@ -60,18 +91,21 @@ export async function registerAccount(username: string, password: string) {
 
   const account = { id: crypto.randomUUID(), username, salt, digest };
   if (!accounts.length) migrateCatalog(account.id);
-  localStorage.setItem(accountsKey, JSON.stringify([...accounts, account]));
-  return startSession(account);
+  const updated = [...accounts, account];
+  if (!isAndroidApp) localStorage.setItem(accountsKey, JSON.stringify(updated));
+  return startSession(account, updated);
 }
 
 export async function signIn(username: string, password: string) {
-  const account = readAccounts().find((entry) => usernameKey(entry.username) === usernameKey(username));
+  const accounts = readAccounts();
+  const account = accounts.find((entry) => usernameKey(entry.username) === usernameKey(username));
   if (!account || await passwordDigest(password, account.salt) !== account.digest) {
     throw new Error('用户名或密码不正确。');
   }
-  return startSession(account);
+  return startSession(account, accounts);
 }
 
-export function signOut() {
-  sessionStorage.removeItem(sessionKey);
+export async function signOut() {
+  if (isAndroidApp) await saveNativeAccounts(nativeAccounts.accounts, null);
+  else sessionStorage.removeItem(sessionKey);
 }

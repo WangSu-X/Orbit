@@ -1,9 +1,9 @@
 import { computed, onUnmounted, reactive, ref, shallowReactive, watch } from 'vue';
 
 import { passwordChangedCloseCode } from '@orbit/host/protocol';
-import type { Agent, RunState, Session, Timeline, TimelineEvent } from '@orbit/host/protocol';
+import type { Agent, ChatPreview, RunState, Session, Timeline, TimelineEvent } from '@orbit/host/protocol';
 
-import { normalizeServerAddress } from '../api/address';
+import { normalizeFingerprint, normalizeServerAddress } from '../api/address';
 import { rpcLink } from '../api/orbit';
 import { messageFor } from '../utils/errors';
 import { agentSettings, loadCatalog, saveCatalog, signature } from './catalog';
@@ -16,6 +16,8 @@ type Link = ReturnType<typeof rpcLink> & {
   supportsSettings: boolean;
   supportsRemoval: boolean;
   verified: boolean;
+  fingerprint?: string;
+  transportError?: string;
   opening?: Promise<Link>;
 };
 type Status = 'offline' | 'connecting' | 'online' | 'reconnecting';
@@ -90,7 +92,7 @@ export function useOrbit(accountId: string) {
     return latest?.state;
   }
 
-  function monitorRun(link: Link, request: { conversationId: string; sessionId: string }, key: string, runId: string, lastSeq: number, startedAt: number) {
+  function monitorRun(serverId: string, link: Link, request: { conversationId: string; sessionId: string }, key: string, runId: string, lastSeq: number, startedAt: number) {
     runSubscriptions.get(key)?.unsubscribe();
     runProgress.set(key, { state: 'running', startedAt });
     const monitor = link.rpc.chat.events.subscribe({ ...request, lastEventId: String(lastSeq) }, {
@@ -100,6 +102,12 @@ export function useOrbit(accountId: string) {
         runProgress.set(key, { state: data.run.state, startedAt });
         runSubscriptions.delete(key);
         monitor.unsubscribe();
+        if (links.get(serverId) === link) {
+          void link.rpc.agents.list.query(undefined, { signal: AbortSignal.timeout(6500) })
+            .then((items) => {
+              if (links.get(serverId) === link) importAgents(serverId, items);
+            }).catch(() => {});
+        }
       },
       onError() {
         if (runSubscriptions.get(key) !== monitor) return;
@@ -131,19 +139,36 @@ export function useOrbit(accountId: string) {
     }
   }
 
+  function updatePreview(chat: NonNullable<LocalAgent['chats'][string]>, preview: ChatPreview | undefined) {
+    if (!preview || (chat.preview && chat.preview.createdAt > preview.createdAt)) return;
+    const text = preview.text.trim().replace(/\s+/g, ' ').slice(0, 240);
+    if (text && (chat.preview?.text !== text || chat.preview.createdAt !== preview.createdAt)) {
+      chat.preview = { text, createdAt: preview.createdAt };
+    }
+  }
+
   function importAgents(serverId: string, remoteAgents: Agent[]) {
     for (const remote of remoteAgents) {
       if (removedAgents.has(remote.id)) continue;
       const existing = agents.value.find((item) => item.chats[serverId]?.conversationId === remote.conversationId || item.id === remote.id);
       const settings = agentSettings({ ...remote, backend: 'codex' });
-      const chat = { conversationId: remote.conversationId, applied: signature(settings) };
+      const chat = { conversationId: remote.conversationId, applied: signature(settings), preview: remote.preview };
       if (existing) {
         existing.chats[serverId] ??= chat;
+        updatePreview(existing.chats[serverId], remote.preview);
       } else {
         catalog.agents.push({ ...settings, id: remote.id, createdAt: remote.createdAt, serverId, chats: { [serverId]: chat } });
       }
     }
   }
+
+  watch(() => {
+    if (currentRun.value || !activeChatKey.value) return;
+    return timeline.value.messages.findLast(({ text }) => text.trim());
+  }, (message) => {
+    const agent = activeAgent.value;
+    if (message && agent?.serverId && agent.chats[agent.serverId]) updatePreview(agent.chats[agent.serverId], message);
+  });
 
   function unsubscribe() {
     subscription?.unsubscribe();
@@ -192,7 +217,9 @@ export function useOrbit(accountId: string) {
         computeErrors.delete(server.id);
         return link;
       } catch (cause) {
-        const message = deadline.aborted ? '连接超时。请确认服务器地址、服务状态和证书。' : messageFor(cause);
+        const message = deadline.aborted
+          ? link.transportError || '连接超时。请确认服务器地址、服务状态和证书。'
+          : messageFor(cause);
         if (links.get(server.id) === link) releaseTransport(server.id, message);
         throw new Error(message);
       } finally {
@@ -205,13 +232,16 @@ export function useOrbit(accountId: string) {
 
   function openServer(server: ServerProfile, password: string, loadAgents = true) {
     const existing = links.get(server.id);
-    if (existing?.password === password) return existing.opening ?? Promise.resolve(existing);
+    if (existing?.password === password && existing.fingerprint === server.fingerprint) {
+      return existing.opening ?? Promise.resolve(existing);
+    }
     if (existing) releaseTransport(server.id);
     computeErrors.delete(server.id);
     statuses.set(server.id, 'connecting');
     const link: Link = {
-      ...rpcLink(server.address, password, {
+      ...rpcLink(server.address, password, server.fingerprint, {
         open() {
+          link.transportError = undefined;
           if (links.get(server.id) !== link || !link.verified || link.opening) return;
           void verifyServer(server, link, false).then(() => {
             if (!subscription && !loading.value && activeServer.value?.id === server.id) {
@@ -221,6 +251,7 @@ export function useOrbit(accountId: string) {
         },
         close(cause) {
           if (links.get(server.id) !== link) return;
+          if (cause?.message) link.transportError = cause.message;
           if (cause?.code === passwordChangedCloseCode) {
             releaseTransport(server.id, '密码已修改，请重新连接。');
           } else if (link.verified) {
@@ -228,7 +259,7 @@ export function useOrbit(accountId: string) {
           }
         },
       }),
-      password, verified: false, supportsSettings: false, supportsRemoval: false,
+      password, fingerprint: server.fingerprint, verified: false, supportsSettings: false, supportsRemoval: false,
     };
     links.set(server.id, link);
     return verifyServer(server, link, loadAgents);
@@ -520,10 +551,12 @@ export function useOrbit(accountId: string) {
   async function saveServer(input: ServerInput, password: string, id?: string) {
     const existing = servers.value.find((item) => item.id === id);
     const address = normalizeServerAddress(input.address);
-    const profile = { name: input.name.trim() || new URL(address).host, address };
+    const fingerprint = normalizeFingerprint(input.fingerprint || '', address);
+    const profile = { name: input.name.trim() || new URL(address).host, address, fingerprint };
     if (servers.value.some((other) => other.id !== id && other.address === address)) throw new Error('该服务器已添加。');
     if (existing?.address === address) {
-      existing.name = profile.name;
+      if (existing.fingerprint !== fingerprint) await authorize(existing, password, fingerprint);
+      Object.assign(existing, profile);
       return existing.id;
     }
 
@@ -560,9 +593,10 @@ export function useOrbit(accountId: string) {
     return server.id;
   }
 
-  async function authorize(server: ServerProfile, password: string) {
+  async function authorize(server: ServerProfile, password: string, fingerprint: string | undefined) {
     if (password.length < 4 || password.length > 256) throw new Error('请输入服务器密码。');
-    await openServer(server, password);
+    await openServer({ ...server, fingerprint }, password);
+    server.fingerprint = fingerprint;
     if (activeServer.value?.id === server.id) await select(activeAgent.value?.id, true);
   }
 
@@ -585,7 +619,7 @@ export function useOrbit(accountId: string) {
     await link.rpc.changePassword.mutate({ password }, { signal: AbortSignal.timeout(6500) });
     if (links.get(server.id) !== link) return;
     releaseTransport(server.id);
-    try { await authorize(server, password); }
+    try { await authorize(server, password, server.fingerprint); }
     catch (cause) { throw new Error(`密码已修改，重新连接失败。${messageFor(cause)}`); }
   }
 
@@ -618,7 +652,7 @@ export function useOrbit(accountId: string) {
       if (links.get(server.id) === link) {
         const run = cache.get(key)?.runs.find((item) => item.id === runId);
         if (run && run.state !== 'running') runProgress.set(key, { state: run.state, startedAt });
-        else monitorRun(link, { conversationId: id, sessionId: selected }, key, runId, lastSeq, startedAt);
+        else monitorRun(server.id, link, { conversationId: id, sessionId: selected }, key, runId, lastSeq, startedAt);
       }
       unacknowledged.delete(key);
       return true;

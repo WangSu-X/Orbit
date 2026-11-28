@@ -47,7 +47,11 @@ test('Host reuses Codex across conversations and recovers threads after disconne
           reply({ thread: { id: `fake-thread-${++started}` } });
           break;
         case 'thread/resume':
-          resumed.push({ threadId: request.params.threadId, instructions: request.params.developerInstructions });
+          resumed.push({
+            threadId: request.params.threadId,
+            instructions: request.params.developerInstructions,
+            sandbox: request.params.sandbox,
+          });
           reply({ thread: { id: request.params.threadId } });
           break;
         case 'turn/start': {
@@ -89,10 +93,10 @@ test('Host reuses Codex across conversations and recovers threads after disconne
   let store;
   let app;
   try {
-    async function open() {
+    async function open(fullAccessAgentId) {
       store = new OrbitStore(dbFile);
       const password = await HostPassword.open(store, initialPassword, false);
-      app = createOrbitRouter({ store, password, workspaceRoot, command: '', socket: socketPath });
+      app = createOrbitRouter({ store, password, workspaceRoot, fullAccessAgentId, command: '', socket: socketPath });
       return app.router.createCaller({ password: initialPassword });
     }
     async function untilFinished(caller, conversationId, runId) {
@@ -161,7 +165,7 @@ test('Host reuses Codex across conversations and recovers threads after disconne
     const updatedChat = await untilFinished(caller, conversationId, changed.runId);
     assert.equal(updatedChat.messages.at(-1).text, 'Orbit New role');
     assert.notEqual(turns.get('New role').socket, turns.get('Hold other').socket);
-    assert.deepEqual(resumed, [{ threadId: 'fake-thread-1', instructions: 'new role' }]);
+    assert.deepEqual(resumed, [{ threadId: 'fake-thread-1', instructions: 'new role', sandbox: 'read-only' }]);
     assert.equal((await caller.chat.snapshot({ conversationId: other })).runs.at(-1).state, 'running');
     await caller.chat.cancel({ conversationId, runId: held.runId });
     assert.equal((await caller.chat.snapshot({ conversationId: other })).runs.at(-1).state, 'running');
@@ -190,7 +194,16 @@ test('Host reuses Codex across conversations and recovers threads after disconne
     assert.equal((await untilFinished(caller, conversationId, recovered.runId)).messages.at(-1).text, 'Orbit After disconnect');
     assert.equal(initialized, 4);
     assert.equal(started, 2);
-    assert.deepEqual(resumed.at(-1), { threadId: 'fake-thread-1', instructions: 'new role' });
+    assert.deepEqual(resumed.at(-1), { threadId: 'fake-thread-1', instructions: 'new role', sandbox: 'read-only' });
+
+    await app.stop();
+    store.close();
+    caller = await open(clientAgentId);
+    const privileged = await send('Selected agent access');
+    await untilFinished(caller, conversationId, privileged.runId);
+    assert.equal(turns.get('Selected agent access').sandboxPolicy.type, 'dangerFullAccess');
+    assert.deepEqual(turns.get('Other').sandboxPolicy.writableRoots, [otherWorkspace]);
+    assert.equal(resumed.at(-1).sandbox, 'danger-full-access');
   } finally {
     await app?.stop();
     store?.close();

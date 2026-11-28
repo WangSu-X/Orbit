@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {
-  ArrowDown, ArrowRight, ArrowUp, Check, ChevronRight, CircleAlert, Clock, LoaderCircle, MessageSquare,
-  Orbit, PanelLeftClose, PanelLeftOpen, Plus, Settings, Settings2, Square, X,
+  ArrowDown, ArrowRight, ArrowUp, Check, ChevronLeft, ChevronRight, CircleAlert, Clock, LoaderCircle, MessageSquare,
+  Orbit, Plus, RotateCcw, Settings, Settings2, Square, X,
 } from 'lucide-vue-next';
 import { computed, nextTick, reactive, ref, watch } from 'vue';
 
@@ -13,10 +13,10 @@ import RunTools from '../components/RunTools.vue';
 import type { OrbitStore } from '../store/orbit';
 import { messageFor } from '../utils/errors';
 
-const props = defineProps<{ orbit: OrbitStore; isActive: boolean; isDialogOpen: boolean; username: string }>();
+const props = defineProps<{ orbit: OrbitStore; isActive: boolean; isMobile: boolean; isDialogOpen: boolean; username: string }>();
 const emit = defineEmits<{
   newAgent: []; editAgent: [id: string]; editAvatar: [id: string];
-  openCompute: []; connectAgent: []; openSessions: []; selectAgent: [id: string];
+  openCompute: []; connectAgent: []; openSessions: []; selectAgent: [id: string]; back: [];
 }>();
 const isSidebarExpanded = defineModel<boolean>('sidebarExpanded', { required: true });
 const { orbit } = props;
@@ -197,7 +197,7 @@ defineExpose({ leave, closeConversationSettings });
 </script>
 
 <template>
-  <aside v-if="isActive" v-show="isSidebarExpanded" id="chat-sidebar" class="sidebar" aria-label="二级导航">
+  <aside v-if="isActive && !isMobile" v-show="isSidebarExpanded" id="chat-sidebar" class="sidebar" aria-label="二级导航">
     <h2 class="sidebar-title">对话</h2>
     <section class="conversations" aria-label="Agent 私聊">
       <div class="list-heading">
@@ -221,19 +221,14 @@ defineExpose({ leave, closeConversationSettings });
       <p v-else class="empty-list">还没有私聊</p>
     </section>
   </aside>
-  <button v-if="isActive && isSidebarExpanded" type="button" class="mobile-sidebar-backdrop"
-    aria-label="关闭 Agent 列表" @click="isSidebarExpanded = false"></button>
-
   <main v-if="isActive" class="workspace">
     <header class="workspace-header chat-header" :aria-label="activeAgent ? activeAgent.name + ' 的私聊' : '对话'">
       <template v-if="activeAgent">
-        <button type="button" class="icon-button mobile-sidebar-trigger"
-          :aria-label="isSidebarExpanded ? '关闭 Agent 列表' : '选择 Agent'"
-          :aria-expanded="isSidebarExpanded" aria-controls="chat-sidebar"
-          @click="isSidebarExpanded = !isSidebarExpanded">
-          <component :is="isSidebarExpanded ? PanelLeftClose : PanelLeftOpen" :size="19" />
+        <button v-if="isMobile" type="button" class="icon-button mobile-chat-back" aria-label="返回对话列表" title="返回对话列表" @click="emit('back')">
+          <ChevronLeft :size="24" />
         </button>
-        <h1 class="header-avatar">
+        <h1 v-if="isMobile" class="mobile-chat-title">{{ activeAgent.name }}</h1>
+        <h1 v-else class="header-avatar">
           <span class="sr-only">{{ activeAgent.name }}</span>
           <button type="button" class="avatar-edit-button" :aria-label="'更换 ' + activeAgent.name + ' 的头像'"
             title="更换头像" @click="emit('editAvatar', activeAgent.id)">
@@ -310,7 +305,7 @@ defineExpose({ leave, closeConversationSettings });
             <section v-for="turn in turns" :key="turn.id" class="turn">
               <template v-for="message in turn.messages" :key="message.id">
                 <div v-if="firstMessagesOfDay.has(message.id)" class="message-date">{{ firstMessagesOfDay.get(message.id) }}</div>
-                <div class="chat-message" :data-message-id="message.id">
+                <div class="chat-message" :class="{ 'chat-message--user': message.role === 'user' }" :data-message-id="message.id">
                   <span v-if="message.role === 'user'" class="person-avatar" aria-hidden="true">{{ accountInitial }}</span>
                   <span v-else class="agent-avatar" aria-hidden="true"><AgentAvatar :avatar="agentAvatar(activeAgent)" /></span>
                   <div class="message-content">
@@ -350,10 +345,10 @@ defineExpose({ leave, closeConversationSettings });
             <textarea v-model="draft" aria-label="消息" :placeholder="'发消息给 ' + activeAgent.name + '…'"
               :disabled="retrying" rows="2" maxlength="32000" @keydown="composerKey"></textarea>
             <div class="composer-controls">
-              <span v-if="retrying">此消息待确认，可重新发送</span>
+              <span v-if="retrying" class="composer-retry">此消息待确认，可重新发送</span>
               <button v-if="(activeSession?.attached || activeSession?.source === 'codex') && !currentRun && !retrying" type="button" class="secondary compact" @click="orbit.watchSession">监看</button>
-              <button v-if="currentRun && !retrying" class="send stop" type="button" aria-label="停止当前回合" title="停止当前回合" @click="stop"><Square :size="11" fill="currentColor" />停止回合</button>
-              <button v-else class="send" type="submit" :aria-label="retrying ? '重新发送' : '发送消息'" :title="retrying ? '重新发送' : '发送消息'" :disabled="!canSend"><ArrowUp :size="15" />{{ retrying ? '重试' : '发送' }}</button>
+              <button v-if="currentRun && !retrying" class="send stop" type="button" aria-label="停止当前回合" title="停止当前回合" @click="stop"><Square :size="12" fill="currentColor" aria-hidden="true" /><span class="send-label">停止回合</span></button>
+              <button v-else class="send" type="submit" :aria-label="retrying ? '重新发送' : '发送消息'" :title="retrying ? '重新发送' : '发送消息'" :disabled="!canSend"><component :is="retrying ? RotateCcw : ArrowUp" :size="17" aria-hidden="true" /><span class="send-label">{{ retrying ? '重试' : '发送' }}</span></button>
             </div>
           </form>
           <p v-if="ready && !watchOnly && !externalRunning" class="composer-keyboard">Enter 发送 · Shift + Enter 换行</p>

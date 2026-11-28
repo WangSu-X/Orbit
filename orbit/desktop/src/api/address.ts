@@ -32,3 +32,11 @@ export function normalizeServerAddress(value: string) {
 export function serverAddress({ address }: { address: string }) {
   return new URL(address).origin;
 }
+
+export function normalizeFingerprint(input: string, address: string) {
+  const fingerprint = input.replace(/[:\s]/g, '').toLowerCase();
+  if (!fingerprint) return undefined;
+  if (!/^[0-9a-f]{64}$/.test(fingerprint)) throw new Error('请输入完整的 SHA-256 证书指纹。');
+  if (!address.startsWith('wss:') || !isTauri()) throw new Error('证书指纹需要在 Orbit 应用中配合 WSS 地址使用。');
+  return fingerprint;
+}

@@ -14,13 +14,11 @@ export class HostPassword {
 
   private constructor(private readonly store: OrbitStore, private record: PasswordRecord, readonly minLength: number) {}
 
-  static async open(store: OrbitStore, initial: string | undefined, remote: boolean) {
-    const minLength = remote ? 12 : 4;
+  static async open(store: OrbitStore, initial: string, minLength: number) {
     let record = store.password();
     if (!record) {
-      const value = initial ?? '1234';
-      HostPassword.validate(value, minLength);
-      record = await HostPassword.encode(value);
+      HostPassword.validate(initial, minLength);
+      record = await HostPassword.encode(initial);
       store.savePassword(record);
     }
     if (record.length < minLength) {

@@ -1,12 +1,13 @@
 import { isTauri } from '@tauri-apps/api/core';
 
-import type { AgentMode, HarnessBackend } from '@orbit/host/protocol';
+import type { AgentMode, ChatPreview, HarnessBackend } from '@orbit/host/protocol';
 
 import { normalizeServerAddress } from '../api/address';
 
 export interface ServerInput {
   name: string;
   address: string;
+  fingerprint?: string;
 }
 
 export interface ServerProfile extends ServerInput { id: string }
@@ -35,6 +36,7 @@ export interface PrivateChat {
   conversationId: string;
   applied: string;
   sessionId?: string;
+  preview?: ChatPreview;
 }
 
 export interface LocalAgent extends AgentInput {

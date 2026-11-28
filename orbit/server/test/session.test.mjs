@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -28,14 +28,19 @@ function nativeTurn(number, status = 'completed') {
 
 test('Session history pages by visible messages, shares an attached thread, and preserves live Orbit turns', { timeout: 10_000 }, async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'orbit-session-')));
+  const extraRoot = await realpath(await mkdtemp(join(tmpdir(), 'orbit-extra-session-')));
+  const extraProject = join(extraRoot, 'project');
+  await mkdir(extraProject);
   const socketPath = process.platform === 'win32' ? '\\\\.\\pipe\\orbit-' + randomUUID() : join(root, 'codex.sock');
   const native = Array.from({ length: 12 }, (_, i) => nativeTurn(i + 1)).reverse();
   const thread = { id: 'external', name: 'Existing Codex session', cwd: root, updatedAt: 1_700_000_012 };
   const otherThread = { id: 'private', name: 'Outside the Host workspace', cwd: tmpdir() };
   const missingThread = { id: 'moved', name: 'Historical working directory', cwd: join(root, 'missing') };
-  const allThreads = [thread, otherThread, missingThread];
+  const extraThread = { id: 'extra-project', name: 'Additional project session', cwd: extraProject };
+  const allThreads = [thread, otherThread, missingThread, extraThread];
   const listRequests = [];
   const pageRequests = [];
+  const turnRequests = [];
   let lastLiveTurn;
   const sockets = new Set();
   const fake = createServer((socket) => {
@@ -60,16 +65,16 @@ test('Session history pages by visible messages, shares an attached thread, and 
         reply({ data, nextCursor: offset + params.limit < native.length ? String(offset + params.limit) : null });
       }
       if (method === 'turn/start') {
-        assert.equal(params.threadId, thread.id);
+        turnRequests.push({ threadId: params.threadId, cwd: params.cwd });
         const turn = {
-          ...nativeTurn(14), startedAt: Math.floor(Date.now() / 1000),
+          ...nativeTurn(params.threadId === thread.id ? 14 : 15), startedAt: Math.floor(Date.now() / 1000),
           items: [{ id: 'ours', type: 'agentMessage', text: 'A live answer' }],
         };
         reply({ turn });
         lastLiveTurn = () => {
           native.unshift(turn);
-          send({ method: 'item/agentMessage/delta', params: { threadId: thread.id, turnId: turn.id, itemId: 'ours', delta: 'A live answer' } });
-          send({ method: 'turn/completed', params: { threadId: thread.id, turn } });
+          send({ method: 'item/agentMessage/delta', params: { threadId: params.threadId, turnId: turn.id, itemId: 'ours', delta: 'A live answer' } });
+          send({ method: 'turn/completed', params: { threadId: params.threadId, turn } });
         };
       }
     });
@@ -77,7 +82,7 @@ test('Session history pages by visible messages, shares an attached thread, and 
   fake.listen(socketPath);
   await once(fake, 'listening');
   const store = new OrbitStore(join(root, 'orbit.sqlite'));
-  const password = await HostPassword.open(store, undefined, false);
+  const password = await HostPassword.open(store, '1234', 4);
   const app = createOrbitRouter({ store, password, workspaceRoot: root, command: '', socket: socketPath });
   try {
     const caller = app.router.createCaller({ password: '1234' });
@@ -128,6 +133,7 @@ test('Session history pages by visible messages, shares an attached thread, and 
       ...other, sessionId: attached.id, clientMessageId: randomUUID(), text: 'Racing message', continueImported: true,
     }), { code: 'CONFLICT' });
     while (!lastLiveTurn) await wait(5);
+    assert.deepEqual(turnRequests[0], { threadId: thread.id, cwd: root });
     lastLiveTurn();
     let final;
     for (let i = 0; i < 100; i++) {
@@ -148,7 +154,7 @@ test('Session history pages by visible messages, shares an attached thread, and 
       const authorized = account.router.createCaller({ password: '1234' });
       const found = (await authorized.sessions.discover(base)).sessions;
       assert.deepEqual(found.map(({ threadId, canContinue }) => [threadId, canContinue]), [
-        [thread.id, true], [otherThread.id, false], [missingThread.id, false],
+        [thread.id, true], [otherThread.id, false], [missingThread.id, false], [extraThread.id, false],
       ]);
       assert.deepEqual(listRequests.at(-1).modelProviders, []);
       assert.ok(listRequests.at(-1).sourceKinds.includes('cli'));
@@ -165,6 +171,28 @@ test('Session history pages by visible messages, shares an attached thread, and 
       await assert.rejects(authorized.agents.create({ ...agent, cwd: tmpdir() }), { code: 'BAD_REQUEST' });
     } finally { await account.stop(); }
 
+    const expanded = createOrbitRouter({ store, password, workspaceRoot: root, sessionRoots: [extraRoot], command: '', socket: socketPath });
+    try {
+      const allowed = expanded.router.createCaller({ password: '1234' });
+      assert.deepEqual((await allowed.sessions.discover(base)).sessions.map(({ threadId }) => threadId), [thread.id, extraThread.id]);
+      await assert.rejects(allowed.agents.create({ ...agent, cwd: extraProject }), { code: 'BAD_REQUEST' });
+      const extra = await allowed.sessions.attach({ ...base, threadId: extraThread.id });
+      assert.equal(extra.canContinue, true);
+      const target = { ...base, sessionId: extra.id, clientMessageId: randomUUID(), text: 'Continue extra project', continueImported: true };
+      lastLiveTurn = undefined;
+      await allowed.chat.send(target);
+      for (let i = 0; i < 100 && !lastLiveTurn; i++) await wait(10);
+      assert.deepEqual(turnRequests.at(-1), { threadId: extraThread.id, cwd: extraProject });
+      assert.ok(lastLiveTurn);
+      lastLiveTurn();
+      for (let i = 0; i < 100 && store.hasActiveSession(extra.id); i++) await wait(10);
+      assert.equal(store.hasActiveSession(extra.id), false);
+      extraThread.cwd = otherThread.cwd;
+      await assert.rejects(allowed.chat.send({ ...target, clientMessageId: randomUUID() }), { code: 'FORBIDDEN' });
+      assert.equal((await caller.sessions.list(base)).find(({ id }) => id === extra.id).canContinue, false);
+      await assert.rejects(caller.chat.send({ ...target, clientMessageId: randomUUID() }), { code: 'FORBIDDEN' });
+    } finally { await expanded.stop(); }
+
     await caller.agents.remove(base);
     await caller.agents.remove(base);
     assert.deepEqual((await caller.agents.list()).map(({ id }) => id), [another.id]);
@@ -177,6 +205,7 @@ test('Session history pages by visible messages, shares an attached thread, and 
     for (const socket of sockets) socket.destroy();
     await new Promise((resolve) => fake.close(resolve));
     await rm(root, { recursive: true, force: true });
+    await rm(extraRoot, { recursive: true, force: true });
   }
 });
 

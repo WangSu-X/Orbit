@@ -174,7 +174,13 @@ fn disconnect_ssh(state: tauri::State<TunnelState>) {
 pub fn run(builder: tauri::Builder<tauri::Wry>) {
     let app = builder
         .manage(TunnelState::default())
-        .invoke_handler(tauri::generate_handler![connect_ssh, ssh_status, disconnect_ssh])
+        .invoke_handler(tauri::generate_handler![
+            connect_ssh,
+            ssh_status,
+            disconnect_ssh,
+            crate::pinned_socket::open_pinned_socket,
+            crate::pinned_socket::write_pinned_socket
+        ])
         .build(tauri::generate_context!())
         .expect("could not initialize Orbit");
     app.run(|handle, event| {

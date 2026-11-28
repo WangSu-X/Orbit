@@ -8,7 +8,7 @@ import type { Agent, RunState, Tool } from './protocol.js';
 type Json = Record<string, unknown>;
 type Notification = { method: string; params?: Json; id?: number | string };
 type Reply = { id: number | string; result?: Json; error?: { code?: number; message?: string } };
-type ExecutionSettings = Pick<Agent, 'cwd' | 'instructions' | 'mode'>;
+type ExecutionSettings = Pick<Agent, 'cwd' | 'instructions'> & { mode: Agent['mode'] | 'danger-full-access' };
 type ThreadOwner = ExecutionSettings & { threadId: string | null };
 type ServerOptions = { cwd: string; command: string; socket?: string };
 type TurnResult = { state: RunState; error: string | null };
@@ -243,9 +243,11 @@ class CodexTurn {
         threadId,
         cwd: agent.cwd,
         approvalPolicy: 'never',
-        sandboxPolicy: agent.mode === 'workspace-write'
-          ? { type: 'workspaceWrite', writableRoots: [agent.cwd], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true }
-          : { type: 'readOnly', networkAccess: false },
+        sandboxPolicy: {
+          'danger-full-access': { type: 'dangerFullAccess' },
+          'workspace-write': { type: 'workspaceWrite', writableRoots: [agent.cwd], networkAccess: false, excludeTmpdirEnvVar: true, excludeSlashTmp: true },
+          'read-only': { type: 'readOnly', networkAccess: false },
+        }[agent.mode],
         input: [{ type: 'text', text, text_elements: [] }],
       });
       const turn = response.turn as Json | undefined;

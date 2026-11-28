@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
 
 import { useNavigation } from '../router/navigation';
 import type { Page } from '../router/navigation';
@@ -9,6 +9,7 @@ import { messageFor } from '../utils/errors';
 import AgentsView from '../views/AgentsView.vue';
 import ChatView from '../views/ChatView.vue';
 import ComputeView from '../views/ComputeView.vue';
+import ConversationListView from '../views/ConversationListView.vue';
 import SettingsView from '../views/SettingsView.vue';
 import OrbitDialogs from './OrbitDialogs.vue';
 import OrbitNavigation from './OrbitNavigation.vue';
@@ -21,9 +22,60 @@ const { page, navigate: setPage } = useNavigation();
 const chatView = ref<InstanceType<typeof ChatView>>();
 const dialogs = ref<InstanceType<typeof OrbitDialogs>>();
 const isDialogOpen = ref(false);
-const isSidebarExpanded = ref(window.matchMedia('(min-width: 641px)').matches);
+const mobileLayout = window.matchMedia('(max-width: 640px)');
+const isMobile = ref(mobileLayout.matches);
+const isSidebarExpanded = ref(!isMobile.value);
+const mobileChatId = ref<string>();
+const isChatDetail = computed(() => isMobile.value && page.value === 'chats' && Boolean(mobileChatId.value));
 const agentSearch = ref('');
 const computeSearch = ref('');
+
+function openMobileChat(id: string) {
+  if (!window.history.state?.orbitChat) window.history.pushState({ orbitChat: id }, '');
+  else window.history.replaceState({ orbitChat: id }, '');
+  mobileChatId.value = id;
+}
+
+function onBack() {
+  if (!isMobile.value) return;
+  const id = window.history.state?.orbitChat;
+  if (isMobile.value && typeof id === 'string' && orbit.agents.value.some((agent) => agent.id === id)) {
+    mobileChatId.value = id;
+    setPage('chats');
+    if (id !== activeAgent.value?.id) void orbit.select(id);
+  } else {
+    chatView.value?.leave();
+    mobileChatId.value = undefined;
+    if (page.value !== 'chats') setPage('chats');
+  }
+}
+
+function updateLayout() {
+  isMobile.value = mobileLayout.matches;
+  if (!isMobile.value && mobileChatId.value) {
+    isSidebarExpanded.value = true;
+    mobileChatId.value = undefined;
+    if (window.history.state?.orbitChat) window.history.replaceState(null, '');
+  }
+}
+
+function backToConversations() {
+  if (window.history.state?.orbitChat) window.history.back();
+  else onBack();
+}
+
+onMounted(() => {
+  if (window.history.state?.orbitChat) {
+    window.history.replaceState(null, '');
+  }
+  window.addEventListener('popstate', onBack);
+  mobileLayout.addEventListener('change', updateLayout);
+});
+
+onUnmounted(() => {
+  window.removeEventListener('popstate', onBack);
+  mobileLayout.removeEventListener('change', updateLayout);
+});
 
 function navigate(next: Page) {
   if (next === page.value) return;
@@ -59,7 +111,7 @@ function connectAgent() {
 
 function select(id: string) {
   navigate('chats');
-  if (window.matchMedia('(max-width: 640px)').matches) isSidebarExpanded.value = false;
+  if (isMobile.value) openMobileChat(id);
   if (id === activeAgent.value?.id) return;
   chatView.value?.closeConversationSettings();
   void orbit.select(id);
@@ -67,11 +119,13 @@ function select(id: string) {
 </script>
 
 <template>
-  <div class="orbit-app" :class="{ 'with-sidebar': isSidebarExpanded && page === 'chats' }">
-    <OrbitNavigation v-model:sidebar-expanded="isSidebarExpanded" :page="page" @navigate="navigate" />
+  <div class="orbit-app" :class="{ 'with-sidebar': !isMobile && isSidebarExpanded && page === 'chats', 'mobile-chat-open': isChatDetail }">
+    <OrbitNavigation v-if="!isChatDetail" v-model:sidebar-expanded="isSidebarExpanded" :page="page" @navigate="navigate" />
 
+    <ConversationListView v-if="isMobile && page === 'chats' && !isChatDetail" :orbit="orbit" @open="select" @new-agent="newAgent" />
     <ChatView ref="chatView" v-model:sidebar-expanded="isSidebarExpanded"
-      :is-active="page === 'chats'" :is-dialog-open="isDialogOpen" :orbit="orbit" :username="username"
+      :is-active="page === 'chats' && (!isMobile || isChatDetail)" :is-mobile="isMobile"
+      :is-dialog-open="isDialogOpen" :orbit="orbit" :username="username" @back="backToConversations"
       @new-agent="newAgent" @edit-agent="dialogs?.editAgent($event)" @edit-avatar="dialogs?.editAvatar($event)"
       @open-compute="navigate('compute')" @connect-agent="connectAgent"
       @open-sessions="dialogs?.openSessions()" @select-agent="select" />
