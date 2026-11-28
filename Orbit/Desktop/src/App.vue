@@ -1,14 +1,18 @@
 <script setup lang="ts">
 import {
-  ArrowDown, ArrowRight, ArrowUp, Bot, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, CircleStop,
-  Download, Folder, LockKeyhole, LogOut, Menu, MessageCircle, Monitor, Orbit, Plus, Search, Settings2, Terminal, X,
+  ArrowDown, ArrowRight, ArrowUp, Bot, Check, ChevronLeft, ChevronRight, CircleAlert, Clock,
+  Download, LogOut, MessageSquare, Monitor, Orbit, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen,
+  Plus, Search, Settings, Settings2, Square, Terminal, X,
 } from 'lucide-vue-next';
-import { computed, nextTick, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onUnmounted, reactive, ref, watch } from 'vue';
+
+import type { CodexSession } from '@orbit/host/protocol';
+
+import MarkdownMessage from './MarkdownMessage.vue';
+import RunTools from './RunTools.vue';
 import { emptyAgent, emptyServer, normalizeServerAddress, serverAddress } from './catalog';
 import type { ServerProfile } from './catalog';
-import type { CodexSession } from '@orbit/host/protocol';
 import { messageFor, useOrbit } from './orbit';
-import MarkdownMessage from './MarkdownMessage.vue';
 
 const props = defineProps<{ accountId: string; username: string }>();
 const emit = defineEmits<{ signOut: [] }>();
@@ -18,11 +22,11 @@ const {
   loading, sending, pending, workspaceRoots, computeStatus, computeErrors, passwordMinimums,
   sessions, activeSession, activeChatKey, historyLoading, externalRunning, watchOnly,
 } = orbit;
-type Page = 'chats' | 'agents' | 'compute';
+type Page = 'chats' | 'agents' | 'compute' | 'settings';
 type Panel = 'agent' | 'remove-agent' | 'server' | 'remove-server' | 'access' | 'password' | 'sessions';
 type AccessMode = 'chat' | 'connect' | 'import';
 const pages = [
-  { id: 'chats', label: '聊天', icon: MessageCircle },
+  { id: 'chats', label: '对话', icon: MessageSquare },
   { id: 'agents', label: 'Agents', icon: Bot },
   { id: 'compute', label: 'Compute', icon: Monitor },
 ] as const;
@@ -60,7 +64,19 @@ const accessTarget = ref<ServerProfile>();
 const password = ref('');
 const confirmPassword = ref('');
 const minimumPasswordLength = computed(() => (accessTarget.value && passwordMinimums.get(accessTarget.value.id)) || 4);
-const sidebar = ref(false);
+const isSidebarExpanded = ref(true);
+const conversationSettings = ref<HTMLElement>();
+const isConversationSettingsOpen = ref(false);
+const isSwitchingSession = ref(false);
+const detailsPreference = reactive(new Map<string, boolean>());
+const wideWindow = window.matchMedia('(min-width: 901px)');
+const isWideWindow = ref(wideWindow.matches);
+function updateWindowWidth(event: MediaQueryListEvent) {
+  isWideWindow.value = event.matches;
+}
+wideWindow.addEventListener('change', updateWindowWidth);
+onUnmounted(() => wideWindow.removeEventListener('change', updateWindowWidth));
+const accountInitial = computed(() => Array.from(props.username)[0]?.toUpperCase() || 'O');
 const scrollArea = ref<HTMLDivElement>();
 const pinnedToBottom = ref(true);
 const scrollPositions = new Map<string, { top: number; pinned: boolean }>();
@@ -85,6 +101,21 @@ const connectionLabel = computed(() => ({
   offline: '未连接', connecting: '正在连接', online: '已连接', reconnecting: '正在重连',
 })[agentStatus.value]);
 const connecting = computed(() => loading.value || agentStatus.value === 'connecting' || agentStatus.value === 'reconnecting');
+const isRunning = computed(() => Boolean(currentRun.value) || externalRunning.value);
+const latestRun = computed(() => timeline.value.runs.at(-1));
+const hasExecutionDetails = computed(() => isRunning.value || timeline.value.tools.length > 0);
+const isDetailsExpanded = computed(() => detailsPreference.get(activeChatKey.value)
+  ?? (isWideWindow.value && hasExecutionDetails.value));
+const executionStatus = computed(() => {
+  if (isRunning.value) return '执行中';
+  if (!latestRun.value) return connectionLabel.value;
+  return { running: '执行中', completed: '已完成', failed: '执行失败', interrupted: '已停止' }[latestRun.value.state];
+});
+const executionPermission = computed(() => {
+  if (activeSession.value?.canContinue === false) return '只读历史';
+  return activeAgent.value?.mode === 'workspace-write' ? '可写工作目录' : '只读';
+});
+const sessionStatus = computed(() => isRunning.value ? '执行中' : loading.value ? '正在加载' : '当前 Session');
 const turns = computed(() => {
   const data = new Map(timeline.value.runs.map((run) => [run.id, { ...run, messages: [] as typeof timeline.value.messages, tools: [] as typeof timeline.value.tools }]));
   for (const message of timeline.value.messages) data.get(message.runId)?.messages.push(message);
@@ -93,6 +124,21 @@ const turns = computed(() => {
   return Array.from(order, (id) => data.get(id)).filter((turn) => turn !== undefined);
 });
 const timeFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+const dateFormat = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric' });
+const dayFormat = new Intl.DateTimeFormat('sv-SE', { year: 'numeric', month: '2-digit', day: '2-digit' });
+const firstMessagesOfDay = computed(() => {
+  const firstMessages = new Map<string, string>();
+  let previousDay = '';
+  for (const turn of turns.value) {
+    for (const message of turn.messages) {
+      const date = new Date(message.createdAt);
+      const day = dayFormat.format(date);
+      if (day !== previousDay) firstMessages.set(message.id, dateFormat.format(date));
+      previousDay = day;
+    }
+  }
+  return firstMessages;
+});
 const title = computed(() => {
   if (panel.value === 'agent') return agentId.value ? 'Agent 设置' : '新建 Agent';
   if (panel.value === 'remove-agent') return '删除 Agent';
@@ -108,14 +154,34 @@ function computeName(id: string | null) {
 }
 
 function navigate(next: Page) {
-  if (next === page.value) {
-    sidebar.value = false;
-    return;
-  }
+  if (next === page.value) return;
+  closeConversationSettings();
   if (page.value === 'chats') saveScroll(activeChatKey.value);
   page.value = next;
-  sidebar.value = false;
   if (next === 'chats') restoreScroll(activeChatKey.value);
+}
+
+function closeConversationSettings() {
+  const settings = conversationSettings.value;
+  if (settings?.matches(':popover-open')) settings.hidePopover();
+}
+
+async function switchConversationSession(id: string) {
+  if (isSwitchingSession.value || id === activeSession.value?.id) return;
+  isSwitchingSession.value = true;
+  try {
+    await orbit.switchSession(id);
+    if (activeSession.value?.id === id && ready.value) {
+      isSidebarExpanded.value = true;
+      closeConversationSettings();
+    }
+  } catch (cause) { error.value = messageFor(cause); }
+  finally { isSwitchingSession.value = false; }
+}
+
+function toggleExecutionDetails() {
+  detailsPreference.set(activeChatKey.value, !isDetailsExpanded.value);
+  closeConversationSettings();
 }
 
 function scrollLatest(behavior: ScrollBehavior = 'instant') {
@@ -169,7 +235,7 @@ watch(activeChatKey, (key, old) => {
   historyError.value = '';
   restoreScroll(key);
 }, { flush: 'sync' });
-watch(() => [timeline.value.lastSeq, timeline.value.messages.at(-1)?.id, timeline.value.messages.at(-1)?.text], () => {
+watch(() => [timeline.value.lastSeq, timeline.value.messages.at(-1)?.id, timeline.value.messages.at(-1)?.text, isDetailsExpanded.value, isSidebarExpanded.value], () => {
   if (pinnedToBottom.value) void nextTick(() => scrollLatest());
 });
 
@@ -184,6 +250,7 @@ function openPanel(next: Panel) {
 }
 
 function editAgent(id?: string) {
+  closeConversationSettings();
   const item = agents.value.find((candidate) => candidate.id === id);
   agentId.value = item?.id;
   agentHasAdvanced.value = Boolean(item && (item.cwd || item.mode !== 'read-only'));
@@ -192,7 +259,6 @@ function editAgent(id?: string) {
     name: item.name, backend: item.backend, serverId: item.serverId, cwd: item.cwd,
     instructions: item.instructions, mode: item.mode,
   } : emptyAgent);
-  sidebar.value = false;
   openPanel('agent');
 }
 
@@ -332,6 +398,7 @@ async function changePassword() {
 }
 
 function openSessions() {
+  closeConversationSettings();
   foundSessions.value = [];
   sessionCursor.value = null;
   searchedSessions.value = false;
@@ -356,8 +423,10 @@ async function selectSession(choice: { id: string } | { title: string } | { thre
   saving.value = true;
   dialogError.value = '';
   try {
-    if ('id' in choice) await orbit.switchSession(choice.id);
-    else await orbit.addSession(choice);
+    const previousSessionId = activeSession.value?.id;
+    if ('id' in choice && choice.id !== previousSessionId) await orbit.switchSession(choice.id);
+    if (!('id' in choice)) await orbit.addSession(choice);
+    if (ready.value && activeSession.value?.id !== previousSessionId) isSidebarExpanded.value = true;
     dialog.value?.close();
   } catch (cause) { dialogError.value = messageFor(cause); }
   finally { saving.value = false; }
@@ -386,42 +455,45 @@ async function stop() {
 
 function select(id: string) {
   navigate('chats');
-  if (id !== activeAgent.value?.id) void orbit.select(id);
+  if (id === activeAgent.value?.id) return;
+  closeConversationSettings();
+  void orbit.select(id);
 }
 </script>
 
 <template>
-  <div class="orbit-app">
-    <header class="app-bar">
-      <div class="brand">
-        <div class="brand-mark"><Orbit :size="19" :stroke-width="1.8" /></div>
-        <span>Orbit</span>
-      </div>
-      <div class="account-menu">
-        <strong :title="username">{{ username }}</strong>
-        <button class="icon-button" type="button" aria-label="退出登录" title="退出登录" @click="emit('signOut')"><LogOut :size="17" /></button>
-      </div>
-    </header>
-
+  <div class="orbit-app" :class="{ 'with-sidebar': isSidebarExpanded && page === 'chats' }">
     <nav class="app-nav" aria-label="一级导航">
       <button v-for="item in pages" :key="item.id" type="button" class="nav-item"
-        :class="{ 'nav-item--active': page === item.id }" :aria-current="page === item.id ? 'page' : undefined" @click="navigate(item.id)">
-        <component :is="item.icon" :size="21" :stroke-width="1.8" />
-        <span>{{ item.label }}</span>
+        :class="{ 'nav-item--active': page === item.id }" :aria-label="item.label" :title="item.label"
+        :aria-current="page === item.id ? 'page' : undefined" @click="navigate(item.id)">
+        <component :is="item.icon" :size="19" :stroke-width="1.8" />
       </button>
+      <div class="rail-actions">
+        <button v-if="page === 'chats'" type="button" class="nav-item sidebar-toggle" aria-controls="chat-sidebar"
+          :aria-label="isSidebarExpanded ? '收起二级菜单' : '展开二级菜单'"
+          :title="isSidebarExpanded ? '收起二级菜单' : '展开二级菜单'" :aria-expanded="isSidebarExpanded"
+          @click="isSidebarExpanded = !isSidebarExpanded">
+          <component :is="isSidebarExpanded ? PanelLeftClose : PanelLeftOpen" :size="19" />
+        </button>
+        <button type="button" class="nav-item account-trigger" :class="{ 'nav-item--active': page === 'settings' }"
+          aria-label="设置" title="设置" :aria-current="page === 'settings' ? 'page' : undefined" @click="navigate('settings')">
+          <Settings :size="19" :stroke-width="1.8" />
+        </button>
+      </div>
     </nav>
 
-    <button v-if="page === 'chats' && sidebar" class="sidebar-backdrop" aria-label="关闭会话列表" @click="sidebar = false"></button>
-    <aside v-if="page === 'chats'" class="sidebar" :class="{ 'sidebar--open': sidebar }">
+    <aside v-if="page === 'chats'" v-show="isSidebarExpanded" id="chat-sidebar" class="sidebar" aria-label="二级导航">
+      <h2 class="sidebar-title">对话</h2>
       <section class="conversations" aria-label="Agent 私聊">
         <div class="list-heading">
-          <h2>私聊 <span v-if="agents.length">{{ agents.length }}</span></h2>
-          <button type="button" class="icon-button" aria-label="新建 Agent" title="新建 Agent" @click="newAgent"><Plus :size="18" /></button>
+          <h3>私聊</h3>
+          <button type="button" class="icon-button" aria-label="新建 Agent" title="新建 Agent" @click="newAgent"><Plus :size="14" /></button>
         </div>
         <nav v-if="agents.length" class="agent-list" aria-label="会话列表">
           <button v-for="item in agents" :key="item.id" type="button" class="agent" :class="{ selected: activeAgent?.id === item.id }"
             :aria-current="activeAgent?.id === item.id ? 'true' : undefined" @click="select(item.id)">
-            <span class="agent-avatar"><Bot :size="18" :stroke-width="1.8" /></span>
+            <span class="agent-avatar"><Bot :size="17" :stroke-width="1.8" /></span>
             <span class="agent-copy">
               <strong>{{ item.name }}</strong>
               <small>{{ computeName(item.serverId) || '待配置 Compute' }}</small>
@@ -430,35 +502,53 @@ function select(id: string) {
         </nav>
         <p v-else class="empty-list">还没有私聊</p>
       </section>
-
     </aside>
 
     <main v-if="page === 'chats'" class="workspace">
-      <header class="workspace-header">
-        <button type="button" class="icon-button menu-toggle" aria-label="打开会话列表" @click="sidebar = true"><Menu :size="22" /></button>
+      <header class="workspace-header chat-header" :aria-label="activeAgent ? activeAgent.name + ' 的私聊' : '对话'">
         <template v-if="activeAgent">
-          <div class="header-avatar"><Bot :size="21" /></div>
-          <div class="header-title">
-            <h1>{{ activeAgent.name }}</h1>
-            <p>
-              <span v-if="activeServer" class="connection-label" :title="connectionLabel"><i :class="agentStatus"></i>{{ activeServer.name }}</span>
-              <span v-else>待配置 Compute</span>
-              <span class="header-divider">·</span>
-              <span>Codex CLI</span>
-              <span v-if="currentWorkspace" :title="currentWorkspace" class="workspace-path"><Folder :size="13" /><span>{{ currentWorkspace }}</span></span>
-            </p>
-          </div>
-          <span class="mode"><LockKeyhole v-if="activeSession?.canContinue === false || activeAgent.mode === 'read-only'" :size="13" /><Terminal v-else :size="13" />
-            {{ activeSession?.canContinue === false ? '只读历史' : activeAgent.mode === 'read-only' ? '只读' : '可写工作目录' }}
-          </span>
-          <button v-if="sessions.length" type="button" class="secondary compact session-trigger"
-            aria-label="选择 Session" :title="activeSession?.title || '选择 Session'"
-            :disabled="agentStatus !== 'online'" @click="openSessions">
-            <span>{{ activeSession?.title || 'Session' }}</span><ChevronDown :size="14" />
+          <h1 class="header-avatar" :title="activeAgent.name">
+            <Bot :size="17" aria-hidden="true" /><span class="sr-only">{{ activeAgent.name }}</span>
+          </h1>
+          <button type="button" class="icon-button conversation-trigger" aria-label="对话设置" title="对话设置"
+            aria-haspopup="dialog" :aria-expanded="isConversationSettingsOpen" popovertarget="conversation-settings">
+            <Settings :size="18" :stroke-width="1.8" />
           </button>
-          <button type="button" class="icon-button" aria-label="Agent 设置" title="Agent 设置" @click="editAgent(activeAgent.id)"><Settings2 :size="19" /></button>
+          <section id="conversation-settings" ref="conversationSettings" class="conversation-settings" popover
+            role="dialog" aria-labelledby="conversation-settings-title"
+            @toggle="isConversationSettingsOpen = $event.newState === 'open'">
+            <header class="conversation-settings-header">
+              <div><h2 id="conversation-settings-title">对话设置</h2><p>{{ activeAgent.name }}</p></div>
+              <button type="button" class="icon-button" aria-label="关闭对话设置" popovertarget="conversation-settings" popovertargetaction="hide"><X :size="15" /></button>
+            </header>
+            <h3>Session</h3>
+            <ul v-if="sessions.length" class="conversation-sessions" aria-label="当前私聊的 Session">
+              <li v-for="item in sessions" :key="item.id">
+                <button type="button" class="conversation-session" :aria-current="activeSession?.id === item.id ? 'true' : undefined"
+                  :aria-disabled="agentStatus !== 'online' || isSwitchingSession || activeSession?.id === item.id"
+                  :disabled="(agentStatus !== 'online' || isSwitchingSession) && activeSession?.id !== item.id"
+                  @click="switchConversationSession(item.id)">
+                  <span class="session-icon"><Clock :size="15" /></span>
+                  <span class="conversation-session-copy"><strong :title="item.title">{{ item.title }}</strong>
+                    <small v-if="activeSession?.id === item.id">{{ sessionStatus }}</small>
+                    <small v-else-if="item.canContinue === false">只读历史</small></span>
+                  <Check v-if="activeSession?.id === item.id" :size="15" />
+                  <ChevronRight v-else :size="15" />
+                </button>
+              </li>
+            </ul>
+            <p v-else class="form-hint">{{ connecting ? '正在加载 Session…' : '连接 Agent 后可查看 Session。' }}</p>
+            <footer class="conversation-settings-actions">
+              <button type="button" class="secondary compact" @click="toggleExecutionDetails">
+                <component :is="isDetailsExpanded ? PanelRightClose : PanelRightOpen" :size="15" />
+                {{ isDetailsExpanded ? '收起执行详情' : '展开执行详情' }}
+              </button>
+              <button v-if="sessions.length" type="button" class="secondary compact" :disabled="agentStatus !== 'online'" @click="openSessions">管理 Session</button>
+              <button type="button" class="icon-button" aria-label="Agent 设置" title="Agent 设置" @click="editAgent(activeAgent.id)"><Settings2 :size="16" /></button>
+            </footer>
+          </section>
         </template>
-        <div v-else class="header-title"><h1>聊天</h1></div>
+        <h1 v-else class="chat-header-title">对话</h1>
       </header>
 
       <div v-if="error && !dialog?.open" class="banner" role="status">
@@ -476,83 +566,113 @@ function select(id: string) {
         <button type="button" class="import-link" @click="navigate('compute')">导入已有 Agent</button>
       </div>
 
-      <template v-else>
-        <div ref="scrollArea" class="message-scroll" @scroll.passive="updateScroll">
-          <div v-if="!turns.length && connecting" class="chat-empty" role="status"><span class="pulse"></span>{{ agentStatus === 'reconnecting' ? '正在重连' : '正在打开私聊' }}</div>
-          <div v-else-if="!turns.length" class="chat-empty">
-            <span class="chat-empty-icon"><MessageCircle :size="23" /></span>
-            <h2>{{ watchOnly ? '此 Session 暂无消息' : `给 ${activeAgent.name} 发条消息` }}</h2>
-            <p v-if="ready && !watchOnly">任务会在选定的远程目录中执行。</p>
-            <p v-else-if="!ready">{{ activeServer ? '连接后即可开始私聊。' : '选择一台 Compute 来运行此 Agent。' }}</p>
-            <button v-if="!ready" type="button" class="primary" @click="connectAgent">{{ activeServer ? '连接 Agent' : '配置 Compute' }}<ArrowRight :size="16" /></button>
-          </div>
-          <div v-else class="message-list">
-            <div v-if="timeline.before" class="history-control">
-              <button type="button" class="secondary compact" :disabled="!ready || historyLoading" @click="loadHistory">
-                {{ historyLoading ? '正在加载…' : '加载更早消息' }}
-              </button>
-              <p v-if="historyError" class="form-error" role="status">{{ historyError }}</p>
+      <div v-else class="chat-body" :class="{ 'with-execution': isDetailsExpanded }">
+        <section class="conversation" aria-label="聊天记录">
+          <div ref="scrollArea" class="message-scroll" @scroll.passive="updateScroll">
+            <div v-if="!turns.length && connecting" class="chat-empty" role="status"><span class="pulse"></span>{{ agentStatus === 'reconnecting' ? '正在重连' : '正在打开私聊' }}</div>
+            <div v-else-if="!turns.length" class="chat-empty">
+              <span class="chat-empty-icon"><MessageSquare :size="23" /></span>
+              <h2>{{ watchOnly ? '此 Session 暂无消息' : `给 ${activeAgent.name} 发条消息` }}</h2>
+              <p v-if="ready && !watchOnly">任务会在选定的远程目录中执行。</p>
+              <p v-else-if="!ready">{{ activeServer ? '连接后即可开始私聊。' : '选择一台 Compute 来运行此 Agent。' }}</p>
+              <button v-if="!ready" type="button" class="primary" @click="connectAgent">{{ activeServer ? '连接 Agent' : '配置 Compute' }}<ArrowRight :size="16" /></button>
             </div>
-            <section v-for="turn in turns" :key="turn.id" class="turn">
-              <template v-for="message in turn.messages" :key="message.id">
-                <div v-if="message.role === 'user'" class="user-message" :data-message-id="message.id">
-                  <MarkdownMessage class="user-bubble" :text="message.text" /><time :datetime="message.createdAt">{{ timeFormat.format(new Date(message.createdAt)) }}</time>
-                </div>
-                <div v-else class="assistant-message" :data-message-id="message.id">
-                  <span class="agent-avatar"><Bot :size="18" :stroke-width="1.8" /></span>
-                  <div class="assistant-content">
-                    <div class="sender"><strong>{{ activeAgent.name }}</strong><time :datetime="message.createdAt">{{ timeFormat.format(new Date(message.createdAt)) }}</time></div>
-                    <div v-if="turn.tools.length && turn.messages.find(({ role }) => role === 'assistant')?.id === message.id" class="tools">
-                      <div v-for="tool in turn.tools" :key="tool.id" class="tool" :class="tool.state">
-                        <Terminal :size="15" /><code :title="tool.label">{{ tool.label }}</code>
-                        <Check v-if="tool.state === 'completed'" :size="15" />
-                        <CircleAlert v-else-if="tool.state === 'failed'" :size="15" />
-                        <span v-else class="pulse"></span>
-                      </div>
-                    </div>
-                    <MarkdownMessage v-if="message.text" class="assistant-text" :text="message.text" />
-                    <div v-if="turn.state === 'running'" class="running"><span class="pulse"></span>{{ message.text ? '正在回复' : '正在远端执行' }}</div>
-                    <p v-else-if="turn.error || turn.state === 'interrupted'" class="turn-error">{{ turn.error || '回合已停止。' }}</p>
-                    <p v-else-if="!message.text" class="running">回合已完成。</p>
-                  </div>
-                </div>
-              </template>
-              <div v-if="turn.external && !turn.messages.some(({ role }) => role === 'assistant')" class="external-progress">
-                <div v-if="turn.tools.length" class="tools">
-                  <div v-for="tool in turn.tools" :key="tool.id" class="tool" :class="tool.state">
-                    <Terminal :size="15" /><code :title="tool.label">{{ tool.label }}</code>
-                  </div>
-                </div>
-                <p v-if="turn.error" class="turn-error">{{ turn.error }}</p>
-                <div v-else-if="turn.state === 'running'" class="running"><span class="pulse"></span>正在运行</div>
+            <div v-else class="message-list">
+              <div v-if="timeline.before" class="history-control">
+                <button type="button" class="secondary compact" :disabled="!ready || historyLoading" @click="loadHistory">
+                  {{ historyLoading ? '正在加载…' : '加载更早消息' }}
+                </button>
+                <p v-if="historyError" class="form-error" role="status">{{ historyError }}</p>
               </div>
-            </section>
-          </div>
-        </div>
-
-        <div v-if="ready || turns.length" class="composer-area">
-          <button v-if="!pinnedToBottom" class="icon-button latest" type="button" aria-label="跳到最新消息" @click="scrollLatest('smooth')"><ArrowDown :size="18" /></button>
-          <div v-if="!ready" class="offline-composer">
-            <span>{{ connecting ? '正在连接 Agent…' : 'Agent 未连接' }}</span>
-            <button v-if="!connecting" type="button" class="secondary" @click="connectAgent">连接 Agent</button>
-          </div>
-          <div v-else-if="watchOnly || externalRunning" class="offline-composer">
-            <span>{{ activeSession?.canContinue === false ? '此 Session 的工作目录不在 Host 工作根目录内，可以查看历史。' : externalRunning ? 'Codex 正在执行当前回合' : '正在监看 Codex Session' }}</span>
-            <button v-if="watchOnly && activeSession?.canContinue !== false" type="button" class="secondary" :disabled="externalRunning" @click="orbit.continueSession">继续对话</button>
-          </div>
-          <form v-else class="composer" @submit.prevent="send">
-            <textarea v-model="draft" aria-label="消息" :placeholder="'发消息给 ' + activeAgent.name + '…'"
-              :disabled="retrying" rows="2" maxlength="32000" @keydown="composerKey"></textarea>
-            <div class="composer-controls">
-              <span v-if="retrying">此消息待确认，可重新发送</span>
-              <span v-else>Enter 发送 · Shift + Enter 换行</span>
-              <button v-if="(activeSession?.attached || activeSession?.source === 'codex') && !currentRun && !retrying" type="button" class="secondary compact" @click="orbit.watchSession">监看</button>
-              <button v-if="currentRun && !retrying" class="send stop" type="button" aria-label="停止当前回合" title="停止当前回合" @click="stop"><CircleStop :size="19" /></button>
-              <button v-else class="send" type="submit" :aria-label="retrying ? '重新发送' : '发送消息'" :title="retrying ? '重新发送' : '发送消息'" :disabled="!canSend"><ArrowUp :size="20" /></button>
+              <section v-for="turn in turns" :key="turn.id" class="turn">
+                <template v-for="message in turn.messages" :key="message.id">
+                  <div v-if="firstMessagesOfDay.has(message.id)" class="message-date">{{ firstMessagesOfDay.get(message.id) }}</div>
+                  <div class="chat-message" :data-message-id="message.id">
+                    <span v-if="message.role === 'user'" class="person-avatar" aria-hidden="true">{{ accountInitial }}</span>
+                    <span v-else class="agent-avatar" aria-hidden="true"><Bot :size="18" :stroke-width="1.8" /></span>
+                    <div class="message-content">
+                      <div class="sender"><strong>{{ message.role === 'user' ? username : activeAgent.name }}</strong>
+                        <time :datetime="message.createdAt">{{ timeFormat.format(new Date(message.createdAt)) }}</time></div>
+                      <MarkdownMessage v-if="message.text" class="chat-text" :text="message.text" />
+                      <template v-if="message.role === 'assistant'">
+                        <RunTools v-if="turn.tools.length && turn.messages.find(({ role }) => role === 'assistant')?.id === message.id"
+                          :tools="turn.tools" :compute="activeServer?.name" />
+                        <div v-if="turn.state === 'running'" class="running"><span class="pulse"></span>{{ message.text ? '正在回复' : '正在远端执行' }}</div>
+                        <p v-else-if="turn.error || turn.state === 'interrupted'" class="turn-error">{{ turn.error || '回合已停止。' }}</p>
+                        <p v-else-if="!message.text && !turn.tools.length" class="running">回合已完成。</p>
+                      </template>
+                    </div>
+                  </div>
+                </template>
+                <div v-if="turn.external && !turn.messages.some(({ role }) => role === 'assistant')" class="external-progress">
+                  <RunTools v-if="turn.tools.length" :tools="turn.tools" :compute="activeServer?.name" />
+                  <p v-if="turn.error" class="turn-error">{{ turn.error }}</p>
+                  <div v-else-if="turn.state === 'running'" class="running"><span class="pulse"></span>正在运行</div>
+                </div>
+              </section>
             </div>
-          </form>
-        </div>
-      </template>
+          </div>
+
+          <div v-if="ready || turns.length" class="composer-area">
+            <button v-if="!pinnedToBottom" class="icon-button latest" type="button" aria-label="跳到最新消息" @click="scrollLatest('smooth')"><ArrowDown :size="18" /></button>
+            <div v-if="!ready" class="offline-composer">
+              <span>{{ connecting ? '正在连接 Agent…' : 'Agent 未连接' }}</span>
+              <button v-if="!connecting" type="button" class="secondary" @click="connectAgent">连接 Agent</button>
+            </div>
+            <div v-else-if="watchOnly || externalRunning" class="offline-composer">
+              <span>{{ activeSession?.canContinue === false ? '此 Session 的工作目录不在 Host 工作根目录内，可以查看历史。' : externalRunning ? 'Codex 正在执行当前回合' : '正在监看 Codex Session' }}</span>
+              <button v-if="watchOnly && activeSession?.canContinue !== false" type="button" class="secondary" :disabled="externalRunning" @click="orbit.continueSession">继续对话</button>
+            </div>
+            <form v-else class="composer" @submit.prevent="send">
+              <textarea v-model="draft" aria-label="消息" :placeholder="'发消息给 ' + activeAgent.name + '…'"
+                :disabled="retrying" rows="2" maxlength="32000" @keydown="composerKey"></textarea>
+              <div class="composer-controls">
+                <span v-if="retrying">此消息待确认，可重新发送</span>
+                <span v-else class="composer-harness"><Terminal :size="14" />Codex CLI</span>
+                <button v-if="(activeSession?.attached || activeSession?.source === 'codex') && !currentRun && !retrying" type="button" class="secondary compact" @click="orbit.watchSession">监看</button>
+                <button v-if="currentRun && !retrying" class="send stop" type="button" aria-label="停止当前回合" title="停止当前回合" @click="stop"><Square :size="11" fill="currentColor" />停止回合</button>
+                <button v-else class="send" type="submit" :aria-label="retrying ? '重新发送' : '发送消息'" :title="retrying ? '重新发送' : '发送消息'" :disabled="!canSend"><ArrowUp :size="15" />{{ retrying ? '重试' : '发送' }}</button>
+              </div>
+            </form>
+            <p v-if="ready && !watchOnly && !externalRunning" class="composer-keyboard">Enter 发送 · Shift + Enter 换行</p>
+          </div>
+        </section>
+        <aside v-if="isDetailsExpanded" class="execution-pane" aria-labelledby="execution-title">
+          <div class="execution-heading"><h2 id="execution-title">执行详情</h2><Terminal :size="17" /></div>
+          <div class="execution-status">
+            <span :class="{ 'is-running': isRunning }">{{ executionStatus }}</span>
+            <p v-if="isRunning && activeServer">当前回合在 {{ activeServer.name }} 上运行。</p>
+            <p v-else-if="latestRun?.error">{{ latestRun.error }}</p>
+          </div>
+          <h2>执行环境</h2>
+          <dl class="execution-environment">
+            <div><dt>Compute</dt><dd>{{ activeServer?.name || '待配置' }}</dd></div>
+            <div><dt>工作目录</dt><dd><code>{{ currentWorkspace || '待连接' }}</code></dd></div>
+            <div><dt>执行权限</dt><dd>{{ executionPermission }}</dd></div>
+            <div><dt>Harness</dt><dd>Codex CLI</dd></div>
+          </dl>
+          <h2>执行记录</h2>
+          <RunTools v-if="timeline.tools.length" :tools="timeline.tools" plain />
+          <p v-else class="form-hint">暂无执行记录</p>
+        </aside>
+      </div>
+    </main>
+
+    <main v-else-if="page === 'settings'" class="management" aria-label="账户设置">
+      <header class="workspace-header management-header">
+        <div class="management-title"><h1>账户</h1></div>
+      </header>
+      <div class="management-scroll">
+        <section class="directory-card account-card-settings" aria-label="本机账户">
+          <div class="directory-card-head">
+            <span class="person-avatar" aria-hidden="true">{{ accountInitial }}</span>
+            <div class="directory-identity"><h2>{{ username }}</h2><span class="directory-meta">本机账户</span></div>
+          </div>
+          <div class="directory-card-foot">
+            <button class="secondary danger-action" type="button" @click="emit('signOut')"><LogOut :size="17" />退出登录</button>
+          </div>
+        </section>
+      </div>
     </main>
 
     <main v-else class="management" :aria-label="page === 'agents' ? 'Agent 管理' : 'Compute 管理'">
@@ -594,7 +714,7 @@ function select(id: string) {
               <p v-if="item.instructions" class="agent-description">{{ item.instructions }}</p>
               <div class="directory-card-foot">
                 <span class="directory-meta compute-meta" :title="computeName(item.serverId)"><Monitor :size="15" />{{ computeName(item.serverId) || '待配置 Compute' }}</span>
-                <button type="button" class="secondary compact" :aria-label="'打开 ' + item.name + ' 的私聊'" @click="select(item.id)"><MessageCircle :size="15" />私聊</button>
+                <button type="button" class="secondary compact" :aria-label="'打开 ' + item.name + ' 的私聊'" @click="select(item.id)"><MessageSquare :size="15" />私聊</button>
               </div>
             </li>
           </ul>
